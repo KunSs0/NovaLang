@@ -87,9 +87,27 @@ public class LoopInvariantCodeMotion implements MirPass {
 
         if (loops == null) return;
 
+        // ---- 统计全函数范围内的寄存器定义次数（含异常局部变量与参数槽位） ----
+        Map<Integer, Integer> funcDefCount = new HashMap<>();
+        for (int p = 0; p <= func.getParams().size(); p++) {
+            funcDefCount.merge(p, 1, Integer::sum);
+        }
+        for (BasicBlock block : blocks) {
+            for (MirInst inst : block.getInstructions()) {
+                if (inst.getDest() >= 0) {
+                    funcDefCount.merge(inst.getDest(), 1, Integer::sum);
+                }
+            }
+        }
+        for (MirFunction.TryCatchEntry tce : func.getTryCatchEntries()) {
+            if (tce.exceptionLocal >= 0) {
+                funcDefCount.merge(tce.exceptionLocal, 1, Integer::sum);
+            }
+        }
+
         // ---- 提升不变量 ----
         for (NaturalLoop loop : loops) {
-            hoistInvariants(loop, blocks, func, preds, n);
+            hoistInvariants(loop, blocks, func, preds, dom, funcDefCount, maxId, idToIdx, n);
         }
     }
 
@@ -211,18 +229,39 @@ public class LoopInvariantCodeMotion implements MirPass {
     // ==================== 不变量提升 ====================
 
     private void hoistInvariants(NaturalLoop loop, List<BasicBlock> blocks, MirFunction func,
-                                  int[][] preds, int n) {
+                                  int[][] preds, BitSet[] dom, Map<Integer, Integer> funcDefCount,
+                                  int maxId, int[] idToIdx, int n) {
         BitSet body = loop.body;
 
-        // 1. 统计循环体内各局部变量的定义次数
+        // 1. 收集循环体内各局部变量的定义次数，以及需要被支配的块（出口前驱与回边源块）
         Map<Integer, Integer> defCount = new HashMap<>();
+        BitSet mustDominateAll = new BitSet(n);
+        BitSet backedgePreds = new BitSet(n);
+        int[] succBuf = new int[16];
+        int headerId = blocks.get(loop.headerIdx).getId();
+
         for (int idx = body.nextSetBit(0); idx >= 0; idx = body.nextSetBit(idx + 1)) {
-            for (MirInst inst : blocks.get(idx).getInstructions()) {
+            BasicBlock block = blocks.get(idx);
+            for (MirInst inst : block.getInstructions()) {
                 if (inst.getDest() >= 0) {
                     defCount.merge(inst.getDest(), 1, Integer::sum);
                 }
             }
+            MirTerminator term = block.getTerminator();
+            int succCount = getSuccessorIds(term, succBuf);
+            for (int s = 0; s < succCount; s++) {
+                int succId = succBuf[s];
+                int succIdx = (succId >= 0 && succId <= maxId) ? idToIdx[succId] : -1;
+                if (succIdx < 0 || !body.get(succIdx)) {
+                    mustDominateAll.set(idx);
+                } else if (succId == headerId) {
+                    mustDominateAll.set(idx);
+                    backedgePreds.set(idx);
+                }
+            }
         }
+
+        Set<Integer> outsideUses = collectOutsideUses(body, blocks, blocks.size());
 
         // 2. 循环体内定义的所有局部变量
         Set<Integer> loopDefs = defCount.keySet();
@@ -234,17 +273,29 @@ public class LoopInvariantCodeMotion implements MirPass {
         while (changed) {
             changed = false;
             for (int idx = body.nextSetBit(0); idx >= 0; idx = body.nextSetBit(idx + 1)) {
+                boolean domAll = dominatesAll(dom, idx, mustDominateAll);
+                boolean domBackedges = domAll || dominatesAll(dom, idx, backedgePreds);
+                if (!domBackedges) continue;
+
                 for (MirInst inst : blocks.get(idx).getInstructions()) {
                     if (invariants.contains(inst)) continue;
                     if (!isPure(inst.getOp())) continue;
-                    if (inst.getDest() < 0) continue;
+                    int dest = inst.getDest();
+                    if (dest < 0) continue;
 
-                    Integer count = defCount.get(inst.getDest());
-                    if (count == null || count != 1) continue;
+                    if (!domAll) {
+                        if (outsideUses.contains(dest) || !isSpeculativelySafe(inst.getOp())) {
+                            continue;
+                        }
+                    }
+
+                    Integer count = defCount.get(dest);
+                    Integer totalCount = funcDefCount.get(dest);
+                    if (count == null || count != 1 || totalCount == null || totalCount != 1) continue;
 
                     if (allOperandsInvariant(inst, loopDefs, invariantDests)) {
                         invariants.add(inst);
-                        invariantDests.add(inst.getDest());
+                        invariantDests.add(dest);
                         changed = true;
                     }
                 }
@@ -255,7 +306,6 @@ public class LoopInvariantCodeMotion implements MirPass {
 
         // 4. 创建 pre-header
         BasicBlock preheader = func.newBlock();
-        int headerId = blocks.get(loop.headerIdx).getId();
 
         // 重定向循环头的外部前驱到 pre-header
         for (int predIdx : preds[loop.headerIdx]) {
@@ -277,6 +327,65 @@ public class LoopInvariantCodeMotion implements MirPass {
         for (int idx = body.nextSetBit(0); idx >= 0; idx = body.nextSetBit(idx + 1)) {
             blocks.get(idx).getInstructions().removeIf(identitySet::contains);
         }
+    }
+
+    private Set<Integer> collectOutsideUses(BitSet body, List<BasicBlock> blocks, int totalBlocks) {
+        Set<Integer> uses = new HashSet<>();
+        for (int i = 0; i < totalBlocks; i++) {
+            if (body.get(i)) continue;
+            BasicBlock block = blocks.get(i);
+            for (MirInst inst : block.getInstructions()) {
+                int[] ops = inst.getOperands();
+                if (ops != null) {
+                    for (int op : ops) {
+                        if (op >= 0) uses.add(op);
+                    }
+                }
+            }
+            MirTerminator term = block.getTerminator();
+            if (term instanceof MirTerminator.Branch) {
+                MirTerminator.Branch b = (MirTerminator.Branch) term;
+                if (b.getCondition() >= 0) uses.add(b.getCondition());
+                if (b.getFusedLeft() >= 0) uses.add(b.getFusedLeft());
+                if (b.getFusedRight() >= 0) uses.add(b.getFusedRight());
+            } else if (term instanceof MirTerminator.Return) {
+                int v = ((MirTerminator.Return) term).getValueLocal();
+                if (v >= 0) uses.add(v);
+            } else if (term instanceof MirTerminator.Switch) {
+                int k = ((MirTerminator.Switch) term).getKey();
+                if (k >= 0) uses.add(k);
+            } else if (term instanceof MirTerminator.Throw) {
+                int ex = ((MirTerminator.Throw) term).getExceptionLocal();
+                if (ex >= 0) uses.add(ex);
+            }
+        }
+        return uses;
+    }
+
+    private boolean isSpeculativelySafe(MirOp op) {
+        switch (op) {
+            case CONST_INT:
+            case CONST_LONG:
+            case CONST_FLOAT:
+            case CONST_DOUBLE:
+            case CONST_STRING:
+            case CONST_BOOL:
+            case CONST_NULL:
+            case CONST_CLASS:
+            case MOVE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private boolean dominatesAll(BitSet[] dom, int dominatorIdx, BitSet targets) {
+        for (int target = targets.nextSetBit(0); target >= 0; target = targets.nextSetBit(target + 1)) {
+            if (!dom[target].get(dominatorIdx)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean allOperandsInvariant(MirInst inst, Set<Integer> loopDefs,
