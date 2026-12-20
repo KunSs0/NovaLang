@@ -416,15 +416,21 @@ final class MirCallDispatcher {
     void checkMethodVisibility(NovaClass receiverClass, String methodName, String owner) {
         com.novalang.runtime.types.Modifier vis = receiverClass.getMethodVisibility(methodName);
         if (vis == com.novalang.runtime.types.Modifier.PRIVATE) {
-            if (owner == null || !owner.equals(receiverClass.getName())) {
+            if (!sameClassName(owner, receiverClass.getName())) {
                 throw new NovaRuntimeException(
                         "Cannot access private method '" + methodName + "' from outside " + receiverClass.getName());
             }
         }
         if (vis == com.novalang.runtime.types.Modifier.PROTECTED) {
-            boolean allowed = owner != null && owner.equals(receiverClass.getName());
+            boolean allowed = sameClassName(owner, receiverClass.getName());
             if (!allowed && owner != null) {
                 MirInterpreter.MirClassInfo ownerInfo = mirInterp.mirClasses.get(owner);
+                if (ownerInfo == null) {
+                    int slash = owner.lastIndexOf('/');
+                    if (slash >= 0 && slash + 1 < owner.length()) {
+                        ownerInfo = mirInterp.mirClasses.get(owner.substring(slash + 1));
+                    }
+                }
                 if (ownerInfo != null && ownerInfo.novaClass != null) {
                     NovaClass sc = ownerInfo.novaClass.getSuperclass();
                     while (sc != null) {
@@ -438,6 +444,18 @@ final class MirCallDispatcher {
                         "Cannot access protected method '" + methodName + "' from outside " + receiverClass.getName());
             }
         }
+    }
+
+    private static boolean sameClassName(String owner, String receiverName) {
+        if (owner == null || receiverName == null) {
+            return false;
+        }
+        if (owner.equals(receiverName)) {
+            return true;
+        }
+        int slash = owner.lastIndexOf('/');
+        return slash >= 0 && slash + 1 < owner.length()
+                && owner.substring(slash + 1).equals(receiverName);
     }
 
     /**

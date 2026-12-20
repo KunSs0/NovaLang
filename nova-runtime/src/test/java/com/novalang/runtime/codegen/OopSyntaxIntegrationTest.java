@@ -739,4 +739,144 @@ class OopSyntaxIntegrationTest {
             assertEquals(3.25, result.asDouble(), 1.0e-9);
         }
     }
+
+    @Nested
+    @DisplayName("未限定与绑定成员函数引用 (NL-04)")
+    class MemberMethodRefTests {
+
+        @Test void testObjectUnqualifiedMemberMethodRef() throws Exception {
+            String pre =
+                "fun noMembers(viewer: String): List<String> = emptyList<String>()\n" +
+                "class Provider {\n" +
+                "    var audience: (String) -> List<String> = ::noMembers\n" +
+                "    fun members(viewer: String): List<String> {\n" +
+                "        val lookup = audience\n" +
+                "        return lookup(viewer)\n" +
+                "    }\n" +
+                "}\n" +
+                "object Entry {\n" +
+                "    val prefix = \"team:\"\n" +
+                "    val provider = Provider()\n" +
+                "    fun register() {\n" +
+                "        provider.audience = ::visibleMembers\n" +
+                "    }\n" +
+                "    fun visibleMembers(viewer: String): List<String> = listOf(prefix + viewer)\n" +
+                "}\n";
+            dual(pre + "Entry.register(); Entry.provider.members(\"Alice\").joinToString(\",\")",
+                 pre + wrap("Entry.register(); return Entry.provider.members(\"Alice\").joinToString(\",\")"),
+                 "team:Alice");
+        }
+
+        @Test void testClassInstanceUnqualifiedMemberMethodRefCapturesOwnThis() throws Exception {
+            String pre =
+                "class Formatter(val prefix: String) {\n" +
+                "    fun format(text: String): String = prefix + text\n" +
+                "    fun callback(): (String) -> String = ::format\n" +
+                "}\n";
+            dual(pre + "val a = Formatter(\"A:\").callback(); val b = Formatter(\"B:\").callback(); a(\"1\") + \"|\" + b(\"2\")",
+                 pre + wrap("val a = Formatter(\"A:\").callback(); val b = Formatter(\"B:\").callback(); return a(\"1\") + \"|\" + b(\"2\")"),
+                 "A:1|B:2");
+        }
+
+        @Test void testInheritedAndOverriddenUnqualifiedMemberMethodRef() throws Exception {
+            String pre =
+                "open class BaseHandler(val base: String) {\n" +
+                "    open fun label(v: String): String = base + \":\" + v\n" +
+                "    fun baseCallback(): (String) -> String = ::label\n" +
+                "}\n" +
+                "class SubHandler(val extra: String) : BaseHandler(\"base\") {\n" +
+                "    override fun label(v: String): String = extra + \":\" + v\n" +
+                "    fun subCallback(): (String) -> String = ::label\n" +
+                "}\n";
+            dual(pre + "val s = SubHandler(\"sub\"); val f1 = s.baseCallback(); val f2 = s.subCallback(); f1(\"x\") + \"|\" + f2(\"y\")",
+                 pre + wrap("val s = SubHandler(\"sub\"); val f1 = s.baseCallback(); val f2 = s.subCallback(); return f1(\"x\") + \"|\" + f2(\"y\")"),
+                 "sub:x|sub:y");
+        }
+
+        @Test void testUnqualifiedMemberMethodRefInsideNestedLambda() throws Exception {
+            String pre =
+                "class Holder {\n" +
+                "    var fn: (String) -> String = { it }\n" +
+                "}\n" +
+                "object Registry {\n" +
+                "    val tag = \"reg\"\n" +
+                "    val holder = Holder()\n" +
+                "    fun install(): (String) -> String {\n" +
+                "        val outer = {\n" +
+                "            val inner = {\n" +
+                "                val cb = ::decorate\n" +
+                "                holder.fn = cb\n" +
+                "                cb\n" +
+                "            }\n" +
+                "            inner()\n" +
+                "        }\n" +
+                "        return outer()\n" +
+                "    }\n" +
+                "    fun decorate(name: String): String = tag + \"/\" + name\n" +
+                "}\n";
+            dual(pre + "val returned = Registry.install(); val stored = Registry.holder.fn; returned(\"a\") + \"|\" + stored(\"b\")",
+                 pre + wrap("val returned = Registry.install(); val stored = Registry.holder.fn; return returned(\"a\") + \"|\" + stored(\"b\")"),
+                 "reg/a|reg/b");
+        }
+
+        @Test void testZeroMultiPrimitiveAndUnitMemberMethodRefs() throws Exception {
+            String pre =
+                "class Counter(var total: Int) {\n" +
+                "    fun current(): Int = total\n" +
+                "    fun add(a: Int, b: Int): Int = total + a + b\n" +
+                "    fun record(delta: Int) { total = total + delta }\n" +
+                "    fun getCurrentRef(): () -> Int = ::current\n" +
+                "    fun getAddRef(): (Int, Int) -> Int = ::add\n" +
+                "    fun getRecordRef(): (Int) -> Unit = ::record\n" +
+                "}\n";
+            dual(pre + "val c = Counter(10); val rec = c.getRecordRef(); rec(5); val cur = c.getCurrentRef(); val add = c.getAddRef(); \"${cur()}|${add(2, 3)}\"",
+                 pre + wrap("val c = Counter(10); val rec = c.getRecordRef(); rec(5); val cur = c.getCurrentRef(); val add = c.getAddRef(); return \"${cur()}|${add(2, 3)}\""),
+                 "15|20");
+        }
+
+        @Test void testPrivateMemberMethodRefInsideObjectAndClass() throws Exception {
+            String pre =
+                "object SecretBox {\n" +
+                "    val key = \"K\"\n" +
+                "    fun exporter(): (String) -> String = ::encode\n" +
+                "    private fun encode(v: String): String = key + \"-\" + v\n" +
+                "}\n";
+            dual(pre + "val fn = SecretBox.exporter(); fn(\"42\")",
+                 pre + wrap("val fn = SecretBox.exporter(); return fn(\"42\")"),
+                 "K-42");
+        }
+
+        @Test void testExplicitBoundObjectAndInstanceMethodRefs() throws Exception {
+            String pre =
+                "open class Greeter(val hi: String) {\n" +
+                "    fun greet(name: String): String = hi + \" \" + name\n" +
+                "}\n" +
+                "class LoudGreeter(hi: String) : Greeter(hi)\n" +
+                "object GlobalGreeter {\n" +
+                "    val hi = \"Hello\"\n" +
+                "    fun greet(name: String): String = hi + \" \" + name\n" +
+                "}\n";
+            dual(pre + "val g = LoudGreeter(\"Hi\"); val f1 = g::greet; val f2 = GlobalGreeter::greet; f1(\"Bob\") + \"|\" + f2(\"Alice\")",
+                 pre + wrap("val g = LoudGreeter(\"Hi\"); val f1 = g::greet; val f2 = GlobalGreeter::greet; return f1(\"Bob\") + \"|\" + f2(\"Alice\")"),
+                 "Hi Bob|Hello Alice");
+        }
+
+        @Test void testScopePrecedenceLocalThenMemberThenTopLevel() throws Exception {
+            String pre =
+                "fun topOnly(v: String): String = \"top:\" + v\n" +
+                "fun shared(v: String): String = \"top-shared:\" + v\n" +
+                "object Scoped {\n" +
+                "    fun shared(v: String): String = \"member:\" + v\n" +
+                "    fun memberWins(): (String) -> String = ::shared\n" +
+                "    fun topFallback(): (String) -> String = ::topOnly\n" +
+                "    fun localWins(): (String) -> String {\n" +
+                "        fun shared(v: String): String = \"local:\" + v\n" +
+                "        return ::shared\n" +
+                "    }\n" +
+                "}\n";
+            dual(pre + "val m = Scoped.memberWins(); val t = Scoped.topFallback(); val l = Scoped.localWins(); m(\"1\") + \"|\" + t(\"2\") + \"|\" + l(\"3\")",
+                 pre + wrap("val m = Scoped.memberWins(); val t = Scoped.topFallback(); val l = Scoped.localWins(); return m(\"1\") + \"|\" + t(\"2\") + \"|\" + l(\"3\")"),
+                 "member:1|top:2|local:3");
+        }
+    }
 }

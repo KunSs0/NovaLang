@@ -439,11 +439,21 @@ final class MirClassRegistrar {
             }
         }
 
-        // object 单例
-        if (cls.getKind() == ClassKind.OBJECT) {
-            NovaValue instance = novaClass.call(interp, Collections.emptyList());
-            novaClass.setStaticField("INSTANCE", instance);
+        // object 单例推迟到模块所有类（含 $Lambda$/$MethodRef$）与顶层函数注册完成后再实例化
+    }
+
+    /** 实例化 object 单例并绑定到静态字段 INSTANCE 与运行环境。 */
+    void instantiateObjectSingleton(MirClass cls) {
+        if (cls.getKind() != ClassKind.OBJECT) {
+            return;
         }
+        MirInterpreter.MirClassInfo info = mirClasses.get(cls.getName());
+        if (info == null || info.novaClass == null) {
+            return;
+        }
+        NovaValue instance = info.novaClass.call(interp, Collections.emptyList());
+        info.novaClass.setStaticField("INSTANCE", instance);
+        interp.getEnvironment().redefine(cls.getName(), instance, false);
     }
 
     // ============ 枚举后处理 ============

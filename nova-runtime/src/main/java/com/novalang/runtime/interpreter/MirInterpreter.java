@@ -385,6 +385,12 @@ final class MirInterpreter {
         }
 
         for (MirClass cls : module.getClasses()) {
+            if (cls.getKind() == ClassKind.OBJECT) {
+                classRegistrar.instantiateObjectSingleton(cls);
+            }
+        }
+
+        for (MirClass cls : module.getClasses()) {
             for (MirFunction method : cls.getMethods()) {
                 if (SPECIAL_CLINIT.equals(method.getName())) {
                     executeFunction(method, new NovaValue[0]);
@@ -395,18 +401,6 @@ final class MirInterpreter {
         for (MirClass cls : module.getClasses()) {
             if (cls.getKind() == ClassKind.ENUM) {
                 classRegistrar.finalizeEnumClass(cls);
-            }
-        }
-
-        for (MirClass cls : module.getClasses()) {
-            if (cls.getKind() == ClassKind.OBJECT) {
-                MirClassInfo info = mirClasses.get(cls.getName());
-                if (info != null && info.novaClass != null) {
-                    NovaValue instance = info.novaClass.getStaticField("INSTANCE");
-                    if (instance != null) {
-                        interp.getEnvironment().redefine(cls.getName(), instance, false);
-                    }
-                }
             }
         }
 

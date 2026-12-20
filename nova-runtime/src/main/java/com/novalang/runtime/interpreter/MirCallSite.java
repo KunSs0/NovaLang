@@ -30,10 +30,10 @@ final class MirCallSite {
 
     static MirCallSite parseVirtual(String extra) {
         String namedInfo = null;
-        int semiColon = extra.indexOf(';');
-        if (semiColon >= 0) {
-            namedInfo = extra.substring(semiColon + 1);
-            extra = extra.substring(0, semiColon);
+        int namedIdx = extra.indexOf(";named:");
+        if (namedIdx >= 0) {
+            namedInfo = extra.substring(namedIdx + 1);
+            extra = extra.substring(0, namedIdx);
         }
         return parseCore(extra, namedInfo);
     }

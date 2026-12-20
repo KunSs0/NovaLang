@@ -1834,14 +1834,40 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                 parameterTypesFromSymbols(memberSymbol.getParameters()), returnType, false);
     }
 
+    private Symbol resolveMemberSymbolInherited(String typeName, String memberName) {
+        if (typeName == null || memberName == null) {
+            return null;
+        }
+        List<String> queue = new ArrayList<String>();
+        Set<String> visited = new HashSet<String>();
+        queue.add(baseType(typeName));
+        for (int i = 0; i < queue.size(); i++) {
+            String current = queue.get(i);
+            if (current == null || !visited.add(current)) {
+                continue;
+            }
+            Symbol typeSymbol = resolveTypeSymbol(current);
+            if (typeSymbol != null && typeSymbol.getMembers() != null) {
+                Symbol memberSymbol = typeSymbol.getMembers().get(memberName);
+                if (memberSymbol != null) {
+                    return memberSymbol;
+                }
+            }
+            for (String superType : superTypeRegistry.getDirectSuperTypes(current)) {
+                String superBase = baseType(superType);
+                if (!visited.contains(superBase)) {
+                    queue.add(superBase);
+                }
+            }
+        }
+        return null;
+    }
+
     private FunctionNovaType inferMemberReferenceType(NovaType receiverType, String memberName, boolean bound) {
         if (receiverType == null || memberName == null) return null;
-        Symbol receiverSymbol = resolveTypeSymbol(receiverType.getTypeName());
-        if (receiverSymbol != null && receiverSymbol.getMembers() != null) {
-            Symbol memberSymbol = receiverSymbol.getMembers().get(memberName);
-            if (memberSymbol != null) {
-                return functionTypeFromMemberSymbol(receiverType, memberSymbol, bound);
-            }
+        Symbol memberSymbol = resolveMemberSymbolInherited(receiverType.getTypeName(), memberName);
+        if (memberSymbol != null) {
+            return functionTypeFromMemberSymbol(receiverType, memberSymbol, bound);
         }
         return functionTypeFromMemberRegistry(receiverType, memberName, bound);
     }
@@ -1850,14 +1876,11 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                                                        FunctionNovaType expectedType) {
         if (receiverType == null || memberName == null || expectedType == null) return null;
 
-        Symbol receiverSymbol = resolveTypeSymbol(receiverType.getTypeName());
-        if (receiverSymbol != null && receiverSymbol.getMembers() != null) {
-            Symbol memberSymbol = receiverSymbol.getMembers().get(memberName);
-            if (memberSymbol != null && memberSymbol.getKind() == SymbolKind.FUNCTION) {
-                FunctionNovaType candidate = functionTypeFromMemberSymbol(receiverType, memberSymbol, true);
-                if (candidate != null && TypeCompatibility.isAssignable(expectedType, candidate, superTypeRegistry)) {
-                    return candidate;
-                }
+        Symbol memberSymbol = resolveMemberSymbolInherited(receiverType.getTypeName(), memberName);
+        if (memberSymbol != null && memberSymbol.getKind() == SymbolKind.FUNCTION) {
+            FunctionNovaType candidate = functionTypeFromMemberSymbol(receiverType, memberSymbol, true);
+            if (candidate != null && TypeCompatibility.isAssignable(expectedType, candidate, superTypeRegistry)) {
+                return candidate;
             }
         }
 
@@ -3382,6 +3405,7 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                 objSym.setInterfaces(java.util.Collections.<String>emptyList());
             }
         }
+        superTypeRegistry.registerClass(node.getName(), objSym.getSuperClass(), objSym.getInterfaces());
 
         predeclareFunctions(node.getMembers(), objScope, objSym);
         for (Declaration member : node.getMembers()) {

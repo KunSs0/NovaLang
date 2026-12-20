@@ -81,4 +81,23 @@ public final class SuperTypeRegistry {
         }
         return false;
     }
+
+    /**
+     * 获取给定类型的直接父类型名称列表（直接父类在前，直接实现的接口在后）。
+     */
+    public List<String> getDirectSuperTypes(String typeName) {
+        if (typeName == null) {
+            return Collections.emptyList();
+        }
+        List<String> result = new ArrayList<String>();
+        String parent = superClasses.get(typeName);
+        if (parent != null) {
+            result.add(parent);
+        }
+        List<String> ifaces = interfaces.get(typeName);
+        if (ifaces != null) {
+            result.addAll(ifaces);
+        }
+        return result;
+    }
 }

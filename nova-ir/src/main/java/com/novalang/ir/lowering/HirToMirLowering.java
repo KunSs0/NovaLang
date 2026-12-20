@@ -99,6 +99,8 @@ public class HirToMirLowering {
 
     // Nova 类/接口方法描述符: className → (methodName → typed JVM descriptor)
     private final Map<String, Map<String, String>> novaMethodDescs = new HashMap<>();
+    /** Nova 类静态方法名集合（如 companion object 合并方法）: className → Set<methodName> */
+    private final Map<String, Set<String>> novaStaticMethodNames = new HashMap<>();
     /** Nova 类/接口的同名方法候选描述符，供降级阶段按实参类型选择。 */
     private final Map<String, Map<String, List<String>>> novaMethodOverloadDescs = new HashMap<>();
     // Nova 类/接口方法声明返回类型: className → (methodName → MIR type)
@@ -558,10 +560,14 @@ public class HirToMirLowering {
             Map<String, String> methodDescs = new HashMap<>();
             Map<String, List<String>> overloadDescs = new HashMap<>();
             Map<String, MirType> methodReturnTypes = new HashMap<>();
+            Set<String> staticMethods = new HashSet<>();
             for (HirFunction m : hc.getMethods()) {
                 if (!m.isExtensionFunction() && !m.getName().startsWith("<")) {
                     String descriptor = buildHirMethodDescriptor(m);
                     methodDescs.put(m.getName(), descriptor);
+                    if (m.getModifiers().contains(Modifier.STATIC)) {
+                        staticMethods.add(m.getName());
+                    }
                     List<String> overloads = overloadDescs.get(m.getName());
                     if (overloads == null) {
                         overloads = new ArrayList<>();
@@ -576,6 +582,9 @@ public class HirToMirLowering {
             if (!methodDescs.isEmpty()) {
                 novaMethodDescs.put(hc.getName(), methodDescs);
                 novaMethodOverloadDescs.put(hc.getName(), overloadDescs);
+            }
+            if (!staticMethods.isEmpty()) {
+                novaStaticMethodNames.put(hc.getName(), staticMethods);
             }
             if (!methodReturnTypes.isEmpty()) {
                 novaMethodReturnTypes.put(hc.getName(), methodReturnTypes);
@@ -802,10 +811,14 @@ public class HirToMirLowering {
                 Map<String, String> methodDescs = new HashMap<>();
                 Map<String, List<String>> overloadDescs = new HashMap<>();
                 Map<String, MirType> methodReturnTypes = new HashMap<>();
+                Set<String> staticMethods = new HashSet<>();
                 for (HirFunction m : hc.getMethods()) {
                     if (!m.isExtensionFunction() && !m.getName().startsWith("<")) {
                         String descriptor = buildHirMethodDescriptor(m);
                         methodDescs.put(m.getName(), descriptor);
+                        if (m.getModifiers().contains(Modifier.STATIC)) {
+                            staticMethods.add(m.getName());
+                        }
                         List<String> overloads = overloadDescs.get(m.getName());
                         if (overloads == null) {
                             overloads = new ArrayList<>();
@@ -824,6 +837,9 @@ public class HirToMirLowering {
                 }
                 novaMethodDescs.put(className, methodDescs);
                 novaMethodOverloadDescs.put(className, overloadDescs);
+                if (!staticMethods.isEmpty()) {
+                    novaStaticMethodNames.put(className, staticMethods);
+                }
                 if (!methodReturnTypes.isEmpty()) {
                     novaMethodReturnTypes.put(className, methodReturnTypes);
                 }
@@ -3632,6 +3648,27 @@ public class HirToMirLowering {
         }
         // 始终注册（即使为空），使 lowerVarRef 的 interpreterMode 保护逻辑能正确区分字段和外部变量
         classFieldNames.put(anonName, fieldSet);
+        if (!"java/lang/Object".equals(superClass) && (classNames.contains(superClass) || externalTypeNames.contains(superClass))) {
+            classSuperClass.put(anonName, superClass);
+        }
+        if (!interfaces.isEmpty()) {
+            classInterfaceMap.put(anonName, interfaces);
+        }
+        Map<String, String> anonMethodDescs = new HashMap<>();
+        for (HirDecl member : expr.getMembers()) {
+            if (member instanceof HirFunction) {
+                HirFunction mf = (HirFunction) member;
+                if (!mf.isExtensionFunction() && !mf.getName().startsWith("<")) {
+                    String interfaceDescriptor = findInterfaceMethodDescriptor(
+                            interfaces, mf.getName(), mf.getParams().size());
+                    anonMethodDescs.put(mf.getName(), interfaceDescriptor != null
+                            ? interfaceDescriptor : buildHirMethodDescriptor(mf));
+                }
+            }
+        }
+        if (!anonMethodDescs.isEmpty()) {
+            novaMethodDescs.put(anonName, anonMethodDescs);
+        }
 
         // 降级成员方法（在 classFieldNames 注册之后，使方法体中的字段引用正确解析为 this.field）
         List<MirFunction> methods = new ArrayList<>();
@@ -4060,9 +4097,21 @@ public class HirToMirLowering {
             // 局部函数引用 ::localFunc → 直接返回局部变量（嵌套函数已编译为 lambda）
             for (int i = builder.getFunction().getLocals().size() - 1; i >= 0; i--) {
                 MirLocal local = builder.getFunction().getLocals().get(i);
-                if (methodName.equals(local.getName())) {
+                if (!"this".equals(local.getName()) && !"$this".equals(local.getName())
+                        && methodName.equals(local.getName())) {
                     return local.getIndex();
                 }
+            }
+
+            // 当前类 / object（含继承链与外层 lambda/匿名类捕获链）成员函数引用
+            ImplicitMethodRef memberRef = resolveImplicitMethodRef(methodName, builder, loc);
+            if (memberRef != null) {
+                if (memberRef.isStatic) {
+                    return emitStaticMethodRef(refName, memberRef.owner, methodName, memberRef.descriptor,
+                            builder, loc);
+                }
+                return emitBoundMethodRef(refName, memberRef.receiverLocal, memberRef.owner, methodName,
+                        memberRef.descriptor, builder, loc);
             }
 
             // 全局函数引用 ::funcName → 生成 FunctionN 包装类，invoke 转发到 $Module.funcName
@@ -4086,58 +4135,7 @@ public class HirToMirLowering {
                         new int[]{nameConst}, MirType.ofObject("java/lang/Object"), loc);
             }
 
-            int paramCount = countDescParams(desc);
-
-            // 创建 invoke 方法：接收 paramCount 个 Object 参数，转发到目标函数
-            List<MirParam> invokeParams = new ArrayList<>();
-            for (int i = 0; i < paramCount; i++) {
-                invokeParams.add(new MirParam("p" + i, MirType.ofObject("java/lang/Object")));
-            }
-            MirFunction invokeFunc = new MirFunction("invoke",
-                    MirType.ofObject("java/lang/Object"), invokeParams, EnumSet.of(Modifier.PUBLIC));
-            MirBuilder invokeBuilder = new MirBuilder(invokeFunc);
-            invokeBuilder.newLocal("this", MirType.ofObject(refName));
-            int[] argLocals = new int[paramCount];
-            for (int i = 0; i < paramCount; i++) {
-                argLocals[i] = invokeBuilder.newLocal("p" + i, MirType.ofObject("java/lang/Object"));
-            }
-            // INVOKESTATIC $Module.funcName(args)
-            String callDesc = desc;
-            String extra = owner + "|" + targetMethodName + "|" + callDesc;
-            String retDescStr = callDesc.substring(callDesc.indexOf(')') + 1);
-            MirType retType = descriptorToMirType(retDescStr);
-            int result = invokeBuilder.emitInvokeStatic(extra, argLocals, retType, loc);
-            if (retType.getKind() == MirType.Kind.VOID) {
-                result = invokeBuilder.emitConstNull(loc);
-            }
-            invokeBuilder.emitReturn(result, loc);
-
-            // 选择 FunctionN 接口
-            List<String> ifaces;
-            switch (paramCount) {
-                case 0:  ifaces = Collections.singletonList("com/novalang/runtime/Function0"); break;
-                case 1:  ifaces = Collections.singletonList("com/novalang/runtime/Function1"); break;
-                case 2:  ifaces = Collections.singletonList("com/novalang/runtime/Function2"); break;
-                case 3:  ifaces = Collections.singletonList("com/novalang/runtime/Function3"); break;
-                default: ifaces = Collections.emptyList(); break;
-            }
-
-            // 生成无参构造器
-            MirFunction ctorFunc = new MirFunction("<init>", MirType.ofVoid(),
-                    Collections.emptyList(), EnumSet.of(Modifier.PUBLIC));
-            MirBuilder ctorBuilder = new MirBuilder(ctorFunc);
-            ctorBuilder.newLocal("this", MirType.ofObject(refName));
-            ctorBuilder.emitReturnVoid(loc);
-
-            List<MirFunction> methods = new ArrayList<>();
-            methods.add(ctorFunc);
-            methods.add(invokeFunc);
-            MirClass refClass = new MirClass(refName, ClassKind.CLASS,
-                    EnumSet.of(Modifier.PUBLIC, Modifier.FINAL),
-                    "java/lang/Object", ifaces,
-                    Collections.emptyList(), methods);
-            addGeneratedClass(refClass);
-            return builder.emitNewObject(refName, new int[0], loc);
+            return emitStaticMethodRef(refName, owner, targetMethodName, desc, builder, loc);
         }
 
         if (expr.isConstructor()) {
@@ -4184,15 +4182,7 @@ public class HirToMirLowering {
             ctorBuilder.newLocal("this", MirType.ofObject(refName));
             ctorBuilder.emitReturnVoid(loc);
 
-            // 选择 FunctionN 接口
-            List<String> ifaces;
-            switch (paramCount) {
-                case 0:  ifaces = Collections.singletonList("com/novalang/runtime/Function0"); break;
-                case 1:  ifaces = Collections.singletonList("com/novalang/runtime/Function1"); break;
-                case 2:  ifaces = Collections.singletonList("com/novalang/runtime/Function2"); break;
-                case 3:  ifaces = Collections.singletonList("com/novalang/runtime/Function3"); break;
-                default: ifaces = Collections.emptyList(); break;
-            }
+            List<String> ifaces = functionInterfacesForArity(paramCount);
 
             List<MirFunction> methods = new ArrayList<>();
             methods.add(ctorFunc);
@@ -4208,76 +4198,263 @@ public class HirToMirLowering {
         if (expr.hasTarget()) {
             // obj::method → 捕获 obj，invoke 中调用 obj.method(args)
             int targetObj = lowerExpr(expr.getTarget(), builder);
-
-            // 默认参数数量 1（单参方法最常见）
-            int paramCount = 1;
-            // 尝试从目标类型的方法描述符获取真实参数数量
             MirType targetType = targetObj >= 0 && targetObj < builder.getFunction().getLocals().size()
                     ? builder.getFunction().getLocals().get(targetObj).getType() : null;
-            if (targetType != null && targetType.getClassName() != null) {
-                Map<String, String> classDescs = novaMethodDescs.get(targetType.getClassName());
-                if (classDescs != null && classDescs.containsKey(methodName)) {
-                    paramCount = countDescParams(classDescs.get(methodName));
-                }
+            String targetOwner = targetType != null ? targetType.getClassName() : null;
+            String desc = targetOwner != null ? lookupNovaMethodDescInherited(targetOwner, methodName) : null;
+            if (targetOwner != null && desc != null && isNovaStaticMethod(targetOwner, methodName)) {
+                return emitStaticMethodRef(refName, targetOwner, methodName, desc, builder, loc);
             }
-
-            // 捕获字段：存储目标对象
-            List<MirField> fields = Collections.singletonList(
-                    new MirField("target", MirType.ofObject("java/lang/Object"), EnumSet.of(Modifier.PUBLIC)));
-
-            // 构造器：接收目标对象
-            MirFunction ctorFunc = new MirFunction("<init>", MirType.ofVoid(),
-                    Collections.singletonList(new MirParam("target", MirType.ofObject("java/lang/Object"))),
-                    EnumSet.of(Modifier.PUBLIC));
-            MirBuilder ctorBuilder = new MirBuilder(ctorFunc);
-            ctorBuilder.newLocal("this", MirType.ofObject(refName));
-            ctorBuilder.newLocal("target", MirType.ofObject("java/lang/Object"));
-            ctorBuilder.emitSetField(0, "target", 1, loc);
-            ctorBuilder.emitReturnVoid(loc);
-
-            // invoke 方法
-            List<MirParam> invokeParams = new ArrayList<>();
-            for (int i = 0; i < paramCount; i++) {
-                invokeParams.add(new MirParam("p" + i, MirType.ofObject("java/lang/Object")));
-            }
-            MirFunction invokeFunc = new MirFunction("invoke",
-                    MirType.ofObject("java/lang/Object"), invokeParams, EnumSet.of(Modifier.PUBLIC));
-            MirBuilder invokeBuilder = new MirBuilder(invokeFunc);
-            invokeBuilder.newLocal("this", MirType.ofObject(refName));
-            int[] argLocals = new int[paramCount];
-            for (int i = 0; i < paramCount; i++) {
-                argLocals[i] = invokeBuilder.newLocal("p" + i, MirType.ofObject("java/lang/Object"));
-            }
-            // 加载 this.target
-            int target = invokeBuilder.emitGetField(0, "target",
-                    MirType.ofObject("java/lang/Object"), loc);
-            // 调用 target.method(args) via NovaDynamic
-            int result = invokeBuilder.emitInvokeVirtualDesc(target, methodName, argLocals,
-                    "java/lang/Object", MethodDescriptor.allObjectDesc(paramCount),
-                    MirType.ofObject("java/lang/Object"), loc);
-            invokeBuilder.emitReturn(result, loc);
-
-            List<String> ifaces;
-            switch (paramCount) {
-                case 0:  ifaces = Collections.singletonList("com/novalang/runtime/Function0"); break;
-                case 1:  ifaces = Collections.singletonList("com/novalang/runtime/Function1"); break;
-                case 2:  ifaces = Collections.singletonList("com/novalang/runtime/Function2"); break;
-                case 3:  ifaces = Collections.singletonList("com/novalang/runtime/Function3"); break;
-                default: ifaces = Collections.emptyList(); break;
-            }
-
-            List<MirFunction> methods = new ArrayList<>();
-            methods.add(ctorFunc);
-            methods.add(invokeFunc);
-            MirClass refClass = new MirClass(refName, ClassKind.CLASS,
-                    EnumSet.of(Modifier.PUBLIC, Modifier.FINAL),
-                    "java/lang/Object", ifaces,
-                    fields, methods);
-            addGeneratedClass(refClass);
-            return builder.emitNewObject(refName, new int[]{targetObj}, loc);
+            return emitBoundMethodRef(refName, targetObj, targetOwner, methodName, desc, builder, loc);
         }
 
         return builder.emitConstNull(loc);
+    }
+
+    /** 隐式成员函数引用解析结果。 */
+    private static final class ImplicitMethodRef {
+        final boolean isStatic;
+        final int receiverLocal;
+        final String owner;
+        final String descriptor;
+
+        ImplicitMethodRef(boolean isStatic, int receiverLocal, String owner, String descriptor) {
+            this.isStatic = isStatic;
+            this.receiverLocal = receiverLocal;
+            this.owner = owner;
+            this.descriptor = descriptor;
+        }
+    }
+
+    private boolean isNovaStaticMethod(String owner, String methodName) {
+        String current = owner;
+        while (current != null) {
+            Set<String> statics = novaStaticMethodNames.get(current);
+            if (statics != null && statics.contains(methodName)) {
+                return true;
+            }
+            Map<String, String> ownDescs = novaMethodDescs.get(current);
+            if (ownDescs != null && ownDescs.containsKey(methodName)) {
+                return false;
+            }
+            current = classSuperClass.get(current);
+        }
+        return false;
+    }
+
+    /**
+     * 解析当前词法作用域内未限定成员函数引用 {@code ::methodName} 的目标类与接收者。
+     * <p>支持带接收者 lambda、普通类/object 实例方法、父类/接口继承方法，以及嵌套 lambda/匿名对象
+     * 沿 {@code $outer} 链捕获外层接收者的场景；先只读扫描命中深度，仅在真正命中时发射 {@code GET_FIELD}。</p>
+     */
+    private ImplicitMethodRef resolveImplicitMethodRef(String methodName, MirBuilder builder, SourceLocation loc) {
+        if (currentReceiverLambda != null && receiverLocalIndex >= 0
+                && receiverLocalIndex < builder.getFunction().getLocals().size()) {
+            MirType recvType = builder.getFunction().getLocals().get(receiverLocalIndex).getType();
+            String recvOwner = recvType != null ? recvType.getClassName() : null;
+            if (recvOwner != null) {
+                String desc = lookupNovaMethodDescInherited(recvOwner, methodName);
+                if (desc != null) {
+                    return new ImplicitMethodRef(isNovaStaticMethod(recvOwner, methodName),
+                            receiverLocalIndex, recvOwner, desc);
+                }
+            }
+        }
+
+        MirLocal thisLocal = findThisLocal(builder);
+        if (thisLocal != null && thisLocal.getType() != null && thisLocal.getType().getClassName() != null) {
+            String scanOwner = thisLocal.getType().getClassName();
+            int hops = 0;
+            int matchedHops = -1;
+            String matchedOwner = null;
+            String matchedDesc = null;
+            while (scanOwner != null) {
+                if (!generatedLambdaNames.contains(scanOwner)) {
+                    String desc = lookupNovaMethodDescInherited(scanOwner, methodName);
+                    if (desc != null) {
+                        matchedHops = hops;
+                        matchedOwner = scanOwner;
+                        matchedDesc = desc;
+                        break;
+                    }
+                }
+                String outerOwner = anonymousOuterOwners.get(scanOwner);
+                if (outerOwner == null) {
+                    break;
+                }
+                scanOwner = outerOwner;
+                hops++;
+            }
+            if (matchedOwner != null) {
+                if (isNovaStaticMethod(matchedOwner, methodName)) {
+                    return new ImplicitMethodRef(true, -1, matchedOwner, matchedDesc);
+                }
+                int receiver = thisLocal.getIndex();
+                String currentOwner = thisLocal.getType().getClassName();
+                for (int step = 0; step < matchedHops; step++) {
+                    String outerOwner = anonymousOuterOwners.get(currentOwner);
+                    receiver = builder.emitGetField(receiver, "$outer", MirType.ofObject(outerOwner), loc);
+                    currentOwner = outerOwner;
+                }
+                return new ImplicitMethodRef(false, receiver, matchedOwner, matchedDesc);
+            }
+        }
+
+        if (currentEnclosingClassName != null) {
+            String desc = lookupNovaMethodDescInherited(currentEnclosingClassName, methodName);
+            if (desc != null) {
+                if (isNovaStaticMethod(currentEnclosingClassName, methodName)) {
+                    return new ImplicitMethodRef(true, -1, currentEnclosingClassName, desc);
+                }
+                if (objectNames.contains(currentEnclosingClassName)) {
+                    int instance = builder.emitGetStatic(currentEnclosingClassName, "INSTANCE",
+                            "L" + currentEnclosingClassName + ";",
+                            MirType.ofObject(currentEnclosingClassName), loc);
+                    return new ImplicitMethodRef(false, instance, currentEnclosingClassName, desc);
+                }
+            }
+        }
+        return null;
+    }
+
+    private List<String> functionInterfacesForArity(int paramCount) {
+        if (paramCount >= 0 && paramCount <= 8) {
+            return Collections.singletonList("com/novalang/runtime/Function" + paramCount);
+        }
+        return Collections.emptyList();
+    }
+
+    /** 生成转发到静态方法（顶层函数、静态导入或伴生静态方法）的 FunctionN 包装类。 */
+    private int emitStaticMethodRef(String refName, String owner, String targetMethodName, String desc,
+                                    MirBuilder builder, SourceLocation loc) {
+        int paramCount = countDescParams(desc);
+        List<MirParam> invokeParams = new ArrayList<>();
+        for (int i = 0; i < paramCount; i++) {
+            invokeParams.add(new MirParam("p" + i, MirType.ofObject("java/lang/Object")));
+        }
+        MirFunction invokeFunc = new MirFunction("invoke",
+                MirType.ofObject("java/lang/Object"), invokeParams, EnumSet.of(Modifier.PUBLIC));
+        MirBuilder invokeBuilder = new MirBuilder(invokeFunc);
+        invokeBuilder.newLocal("this", MirType.ofObject(refName));
+        int[] argLocals = new int[paramCount];
+        for (int i = 0; i < paramCount; i++) {
+            argLocals[i] = invokeBuilder.newLocal("p" + i, MirType.ofObject("java/lang/Object"));
+        }
+        String extra = owner + "|" + targetMethodName + "|" + desc;
+        String retDescStr = desc.substring(desc.indexOf(')') + 1);
+        MirType retType = descriptorToMirType(retDescStr);
+        int result = invokeBuilder.emitInvokeStatic(extra, argLocals, retType, loc);
+        if (retType.getKind() == MirType.Kind.VOID) {
+            result = invokeBuilder.emitConstNull(loc);
+        }
+        invokeBuilder.emitReturn(result, loc);
+
+        MirFunction ctorFunc = new MirFunction("<init>", MirType.ofVoid(),
+                Collections.emptyList(), EnumSet.of(Modifier.PUBLIC));
+        MirBuilder ctorBuilder = new MirBuilder(ctorFunc);
+        ctorBuilder.newLocal("this", MirType.ofObject(refName));
+        ctorBuilder.emitReturnVoid(loc);
+
+        List<MirFunction> methods = new ArrayList<>();
+        methods.add(ctorFunc);
+        methods.add(invokeFunc);
+        MirClass refClass = new MirClass(refName, ClassKind.CLASS,
+                EnumSet.of(Modifier.PUBLIC, Modifier.FINAL),
+                "java/lang/Object", functionInterfacesForArity(paramCount),
+                Collections.emptyList(), methods);
+        addGeneratedClass(refClass);
+        return builder.emitNewObject(refName, new int[0], loc);
+    }
+
+    /** 生成绑定目标实例接收者的 FunctionN 包装类，invoke 中转发到目标实例方法。 */
+    private int emitBoundMethodRef(String refName, int targetObj, String targetOwner,
+                                   String methodName, String desc,
+                                   MirBuilder builder, SourceLocation loc) {
+        int paramCount = resolveBoundMethodRefArity(targetOwner, methodName, desc);
+
+        List<MirField> fields = Collections.singletonList(
+                new MirField("target", MirType.ofObject("java/lang/Object"), EnumSet.of(Modifier.PUBLIC)));
+
+        MirFunction ctorFunc = new MirFunction("<init>", MirType.ofVoid(),
+                Collections.singletonList(new MirParam("target", MirType.ofObject("java/lang/Object"))),
+                EnumSet.of(Modifier.PUBLIC));
+        MirBuilder ctorBuilder = new MirBuilder(ctorFunc);
+        ctorBuilder.newLocal("this", MirType.ofObject(refName));
+        ctorBuilder.newLocal("target", MirType.ofObject("java/lang/Object"));
+        ctorBuilder.emitSetField(0, "target", 1, loc);
+        ctorBuilder.emitReturnVoid(loc);
+
+        List<MirParam> invokeParams = new ArrayList<>();
+        for (int i = 0; i < paramCount; i++) {
+            invokeParams.add(new MirParam("p" + i, MirType.ofObject("java/lang/Object")));
+        }
+        MirFunction invokeFunc = new MirFunction("invoke",
+                MirType.ofObject("java/lang/Object"), invokeParams, EnumSet.of(Modifier.PUBLIC));
+        MirBuilder invokeBuilder = new MirBuilder(invokeFunc);
+        invokeBuilder.newLocal("this", MirType.ofObject(refName));
+        int[] argLocals = new int[paramCount];
+        for (int i = 0; i < paramCount; i++) {
+            argLocals[i] = invokeBuilder.newLocal("p" + i, MirType.ofObject("java/lang/Object"));
+        }
+        int target = invokeBuilder.emitGetField(0, "target",
+                MirType.ofObject("java/lang/Object"), loc);
+        int result;
+        if (targetOwner != null && desc != null) {
+            String retDescStr = desc.substring(desc.indexOf(')') + 1);
+            MirType retType = descriptorToMirType(retDescStr);
+            if (interfaceNames.contains(targetOwner)) {
+                result = invokeBuilder.emitInvokeInterfaceDesc(target, methodName, argLocals,
+                        targetOwner, desc, retType, loc);
+            } else {
+                result = invokeBuilder.emitInvokeVirtualDesc(target, methodName, argLocals,
+                        targetOwner, desc, retType, loc);
+            }
+            if (retType.getKind() == MirType.Kind.VOID) {
+                result = invokeBuilder.emitConstNull(loc);
+            }
+        } else {
+            result = emitDynamicInvoke(target, methodName, argLocals, invokeBuilder, loc);
+        }
+        invokeBuilder.emitReturn(result, loc);
+
+        List<MirFunction> methods = new ArrayList<>();
+        methods.add(ctorFunc);
+        methods.add(invokeFunc);
+        MirClass refClass = new MirClass(refName, ClassKind.CLASS,
+                EnumSet.of(Modifier.PUBLIC, Modifier.FINAL),
+                "java/lang/Object", functionInterfacesForArity(paramCount),
+                fields, methods);
+        addGeneratedClass(refClass);
+        return builder.emitNewObject(refName, new int[]{targetObj}, loc);
+    }
+
+    private int resolveBoundMethodRefArity(String targetOwner, String methodName, String desc) {
+        if (desc != null) {
+            return countDescParams(desc);
+        }
+        if (targetOwner != null && !isKnownNovaType(targetOwner)) {
+            Class<?> javaClass = resolveJavaClass(targetOwner);
+            if (javaClass != null) {
+                int matchedCount = -1;
+                for (java.lang.reflect.Method m : javaClass.getMethods()) {
+                    if (!m.getName().equals(methodName)
+                            || java.lang.reflect.Modifier.isStatic(m.getModifiers())) {
+                        continue;
+                    }
+                    int count = m.getParameterCount();
+                    if (matchedCount < 0) {
+                        matchedCount = count;
+                    } else if (matchedCount != count) {
+                        matchedCount = -1;
+                        break;
+                    }
+                }
+                if (matchedCount >= 0) {
+                    return matchedCount;
+                }
+            }
+        }
+        return 1;
     }
 
     /** 从 JVM 描述符 "(Ljava/lang/Object;I)V" 计算参数个数 */
