@@ -113,8 +113,10 @@ public class HirToMirLowering {
     private final Map<String, String> topLevelFuncDescs = new HashMap<>();
     // 顶层函数声明: funcName → HirFunction（用于默认参数填充）
     private final Map<String, HirFunction> topLevelFunctionDecls = new HashMap<>();
-    // 类构造器声明: className → HirFunction（用于默认参数填充）
+    // 类构造器声明: className → 主构造器 HirFunction
     private final Map<String, HirFunction> classConstructorDecls = new HashMap<>();
+    // 类全部构造器声明: className → 构造器列表（主构造器 + 次级构造器，用于命名参数与默认参数匹配）
+    private final Map<String, List<HirFunction>> classAllConstructorDecls = new HashMap<>();
     // 局部函数声明: funcName → HirFunction（用于嵌套函数默认参数填充）
     private final Map<String, HirFunction> localFunctionDecls = new HashMap<>();
     // 每个 MIR 函数中可作为接收者 lambda 调用的局部变量索引。
@@ -825,9 +827,10 @@ public class HirToMirLowering {
                 if (!methodReturnTypes.isEmpty()) {
                     novaMethodReturnTypes.put(className, methodReturnTypes);
                 }
-                // 记录主构造器（用于默认参数填充）
+                // 记录主构造器与全部构造器声明（用于默认参数与命名参数填充）
                 if (!hc.getConstructors().isEmpty()) {
                     classConstructorDecls.put(className, hc.getConstructors().get(0));
+                    classAllConstructorDecls.put(className, hc.getConstructors());
                 }
                 // 记录字段名（用于区分字段调用和方法调用）
                 // 始终注册（即使为空），使字段保护逻辑能正确区分字段和外部变量
@@ -5016,18 +5019,7 @@ public class HirToMirLowering {
         // 类构造器调用 → NEW_OBJECT
         String classInternalName = resolveKnownNovaClassInternalName(name);
         if (classInternalName != null) {
-            // 默认参数填充
-            List<Expression> effectiveArgs = expr.getArgs();
-            HirFunction ctorDecl = classConstructorDecls.get(classInternalName);
-            if (ctorDecl != null && effectiveArgs.size() < ctorDecl.getParams().size()) {
-                effectiveArgs = new ArrayList<>(effectiveArgs);
-                for (int i = effectiveArgs.size(); i < ctorDecl.getParams().size(); i++) {
-                    HirParam param = ctorDecl.getParams().get(i);
-                    if (param.hasDefaultValue()) {
-                        effectiveArgs.add(param.getDefaultValue());
-                    }
-                }
-            }
+            List<Expression> effectiveArgs = resolveConstructorCallArgs(classInternalName, expr);
             int[] args = lowerArgs(effectiveArgs, builder);
             return builder.emitNewObject(classInternalName, args, expr.getLocation());
         }
@@ -5744,6 +5736,104 @@ public class HirToMirLowering {
         int standardResult = lowerStandardMethodCall(target, methodName, args, expr.getArgs(), builder, loc);
         NovaCompileProfile.add("hir-to-mir.call.standard", standardStart);
         return standardResult;
+    }
+
+    /**
+     * 解析类构造器调用的实参列表，支持位置参数、命名参数、默认参数以及次级构造器重载。
+     */
+    private List<Expression> resolveConstructorCallArgs(String classInternalName, HirCall expr) {
+        List<HirFunction> ctors = classAllConstructorDecls.get(classInternalName);
+        if (ctors == null || ctors.isEmpty()) {
+            HirFunction primaryCtor = classConstructorDecls.get(classInternalName);
+            if (primaryCtor == null) {
+                return expr.getArgs();
+            }
+            ctors = Collections.singletonList(primaryCtor);
+        }
+
+        List<Expression> positionalArgs = expr.getArgs();
+        Map<String, Expression> namedArgs = expr.getNamedArgs();
+        boolean hasNamed = namedArgs != null && !namedArgs.isEmpty();
+
+        if (hasNamed) {
+            // 1. 优先匹配：位置参数不越界、命名参数命中剩余形参、其余省略形参均有默认值
+            for (HirFunction ctor : ctors) {
+                if (matchesNamedConstructorCall(ctor, positionalArgs, namedArgs, true)) {
+                    return mergeArgsWithDefaults(expr, ctor);
+                }
+            }
+            // 2. 次优匹配：形参表包含所有命名参数键
+            for (HirFunction ctor : ctors) {
+                if (matchesNamedConstructorCall(ctor, positionalArgs, namedArgs, false)) {
+                    return mergeArgsWithDefaults(expr, ctor);
+                }
+            }
+            return mergeArgsWithDefaults(expr, ctors.get(0));
+        }
+
+        // 无命名参数：存在精确参数个数匹配的构造器时，按位置参数直调（保护次级构造器重载）
+        for (HirFunction ctor : ctors) {
+            if (ctor.getParams().size() == positionalArgs.size()) {
+                return positionalArgs;
+            }
+        }
+        // 否则选择尾部剩余形参全部带默认值的构造器补齐默认值
+        for (HirFunction ctor : ctors) {
+            List<HirParam> params = ctor.getParams();
+            if (positionalArgs.size() < params.size() && allRemainingHaveDefaults(params, positionalArgs.size())) {
+                return mergeArgsWithDefaults(expr, ctor);
+            }
+        }
+        return positionalArgs;
+    }
+
+    private boolean matchesNamedConstructorCall(HirFunction ctor, List<Expression> positionalArgs,
+                                                Map<String, Expression> namedArgs,
+                                                boolean requireDefaultsForOmitted) {
+        List<HirParam> params = ctor.getParams();
+        if (positionalArgs.size() > params.size()) {
+            return false;
+        }
+        Set<String> covered = new HashSet<>();
+        for (int i = 0; i < positionalArgs.size(); i++) {
+            covered.add(params.get(i).getName());
+        }
+        for (String key : namedArgs.keySet()) {
+            int idx = findParamIndex(params, key);
+            if (idx < 0) {
+                return false;
+            }
+            if (requireDefaultsForOmitted && idx < positionalArgs.size()) {
+                return false;
+            }
+            covered.add(key);
+        }
+        if (requireDefaultsForOmitted) {
+            for (HirParam param : params) {
+                if (!covered.contains(param.getName()) && !param.hasDefaultValue()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean allRemainingHaveDefaults(List<HirParam> params, int startIndex) {
+        for (int i = startIndex; i < params.size(); i++) {
+            if (!params.get(i).hasDefaultValue()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int findParamIndex(List<HirParam> params, String paramName) {
+        for (int i = 0; i < params.size(); i++) {
+            if (paramName.equals(params.get(i).getName())) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     /**

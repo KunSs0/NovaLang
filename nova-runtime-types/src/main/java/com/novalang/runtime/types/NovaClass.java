@@ -110,6 +110,17 @@ public final class NovaClass extends AbstractNovaValue implements NovaCallable {
     }
 
     @Override
+    public List<String> getParamNames() {
+        if (constructorCallable != null) {
+            return constructorCallable.getParamNames();
+        }
+        if (!hirConstructors.isEmpty()) {
+            return hirConstructors.get(0).getParamNames();
+        }
+        return null;
+    }
+
+    @Override
     public NovaValue call(ExecutionContext ctx, List<NovaValue> args) {
         return ctx.instantiate(this, args, null);
     }

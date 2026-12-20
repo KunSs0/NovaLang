@@ -112,17 +112,39 @@ final class FunctionExecutor {
             Object delegate = interp.createJavaDelegate(instance, novaClass, superArgs);
             if (delegate != null) instance.setJavaDelegate(delegate);
         }
-        // If there are HIR constructors, match by parameter count
+        // If there are HIR constructors, match by parameter count / named args
         List<NovaCallable> hirCtors = novaClass.getHirConstructors();
         if (!hirCtors.isEmpty()) {
-            int argCount = args.size() + (namedArgs != null ? namedArgs.size() : 0);
+            boolean hasNamed = namedArgs != null && !namedArgs.isEmpty();
+            int argCount = args.size() + (hasNamed ? namedArgs.size() : 0);
             NovaCallable matched = null;
+            if (hasNamed) {
+                for (NovaCallable c : hirCtors) {
+                    List<String> paramNames = c.getParamNames();
+                    if (paramNames == null || args.size() > paramNames.size()) {
+                        continue;
+                    }
+                    boolean allMatched = true;
+                    for (String key : namedArgs.keySet()) {
+                        if (!paramNames.contains(key)) {
+                            allMatched = false;
+                            break;
+                        }
+                    }
+                    if (allMatched) {
+                        matched = c;
+                        break;
+                    }
+                }
+            }
             // Try exact parameter count match
-            for (NovaCallable c : hirCtors) {
-                int arity = c.getArity();
-                if (arity == argCount || arity == -1) {
-                    matched = c;
-                    break;
+            if (matched == null) {
+                for (NovaCallable c : hirCtors) {
+                    int arity = c.getArity();
+                    if (arity == argCount || arity == -1) {
+                        matched = c;
+                        break;
+                    }
                 }
             }
             // Try constructors with default values (arity may be larger)
@@ -137,22 +159,35 @@ final class FunctionExecutor {
                 }
             }
             if (matched == null) {
-                if (!args.isEmpty() || (namedArgs != null && !namedArgs.isEmpty())) {
+                if (!args.isEmpty() || hasNamed) {
                     throw new NovaRuntimeException("No matching constructor for " + novaClass.getName()
                         + " with " + args.size() + " argument(s)");
                 }
             }
             if (matched != null) {
-                // MIR 路径默认参数：不足的参数用 null 补齐（MIR 函数体中有 null 检查 + 默认值赋值）
                 List<NovaValue> callArgs = args;
-                if (matched instanceof MirCallable && args.size() < matched.getArity()) {
+                if (hasNamed && matched.getParamNames() != null && !matched.getParamNames().isEmpty()) {
+                    List<String> paramNames = matched.getParamNames();
+                    callArgs = new java.util.ArrayList<>(java.util.Collections.nCopies(
+                            paramNames.size(), com.novalang.runtime.NovaNull.NULL));
+                    for (int i = 0; i < args.size() && i < paramNames.size(); i++) {
+                        callArgs.set(i, args.get(i));
+                    }
+                    for (Map.Entry<String, NovaValue> entry : namedArgs.entrySet()) {
+                        int idx = paramNames.indexOf(entry.getKey());
+                        if (idx >= 0) {
+                            callArgs.set(idx, entry.getValue());
+                        }
+                    }
+                } else if (matched instanceof MirCallable && args.size() < matched.getArity()) {
+                    // MIR 路径默认参数：不足的参数用 null 补齐（MIR 函数体中有 null 检查 + 默认值赋值）
                     callArgs = new java.util.ArrayList<>(args);
                     while (callArgs.size() < matched.getArity()) {
                         callArgs.add(com.novalang.runtime.NovaNull.NULL);
                     }
                 }
                 NovaBoundMethod bound = new NovaBoundMethod(instance, matched);
-                executeBoundMethod(bound, callArgs, namedArgs);
+                executeBoundMethod(bound, callArgs, null);
             }
         } else {
             // No explicit constructor: no args accepted

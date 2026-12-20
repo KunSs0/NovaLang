@@ -550,6 +550,8 @@ final class StaticMethodDispatcher {
                 List<com.novalang.ir.mir.MirParam> params = ((MirCallable) envVal).getFunction().getParams();
                 paramNames = new ArrayList<>();
                 for (com.novalang.ir.mir.MirParam p : params) paramNames.add(p.getName());
+            } else if (envVal instanceof NovaClass) {
+                paramNames = resolveClassConstructorParamNames((NovaClass) envVal, positionalCount, namedKeys);
             } else if (envVal instanceof NovaCallable) {
                 // 非 MirCallable 但有 paramNames 方法
                 List<String> pn = ((NovaCallable) envVal).getParamNames();
@@ -574,6 +576,41 @@ final class StaticMethodDispatcher {
             }
         }
         return reordered;
+    }
+
+
+    private List<String> resolveClassConstructorParamNames(NovaClass novaClass,
+                                                           int positionalCount,
+                                                           String[] namedKeys) {
+        List<NovaCallable> ctors = novaClass.getHirConstructors();
+        List<String> fallback = null;
+        for (NovaCallable ctor : ctors) {
+            List<String> pn = ctor.getParamNames();
+            if (pn == null || pn.isEmpty()) {
+                continue;
+            }
+            if (fallback == null) {
+                fallback = pn;
+            }
+            if (positionalCount > pn.size()) {
+                continue;
+            }
+            boolean allMatched = true;
+            for (String key : namedKeys) {
+                if (!pn.contains(key)) {
+                    allMatched = false;
+                    break;
+                }
+            }
+            if (allMatched) {
+                return pn;
+            }
+        }
+        if (fallback != null) {
+            return fallback;
+        }
+        List<String> pn = novaClass.getParamNames();
+        return (pn != null && !pn.isEmpty()) ? pn : null;
     }
 
     /** $PipeCall — 管道操作符: 解析 spread/reified/named，先查函数再尝试方法调用 */

@@ -106,6 +106,48 @@ class OopSyntaxIntegrationTest {
             dual(pre + "Vec3(1, 2, 3).sum()",
                  pre + wrap("return Vec3(1, 2, 3).sum()"), 6);
         }
+
+        @Test void testConstructorNamedArgsOverrideDefault() throws Exception {
+            String pre = "class Example(val name: String, val visible: Boolean = false)\n";
+            dual(pre + "Example(\"positional\", true).visible && Example(\"named\", visible = true).visible && !Example(\"default\").visible",
+                 pre + wrap("return Example(\"positional\", true).visible && Example(\"named\", visible = true).visible && !Example(\"default\").visible"),
+                 true);
+        }
+
+        @Test void testConstructorNamedArgsSkipAndReorderDefaults() throws Exception {
+            String pre = "class Widget(val id: String, val x: Int = 10, val y: Int = 20, val visible: Boolean = false)\n";
+            String expr = "val a = Widget(\"w1\", visible = true, y = 42)\n" +
+                    "val b = Widget(visible = true, id = \"w2\")\n" +
+                    "a.id + \":\" + a.x + \":\" + a.y + \":\" + a.visible + \"|\" + b.id + \":\" + b.x + \":\" + b.y + \":\" + b.visible";
+            dual(pre + expr,
+                 pre + wrap("val a = Widget(\"w1\", visible = true, y = 42)\n" +
+                         "    val b = Widget(visible = true, id = \"w2\")\n" +
+                         "    return a.id + \":\" + a.x + \":\" + a.y + \":\" + a.visible + \"|\" + b.id + \":\" + b.x + \":\" + b.y + \":\" + b.visible"),
+                 "w1:10:42:true|w2:10:20:true");
+        }
+
+        @Test void testConstructorNamedArgsWithSecondaryConstructor() throws Exception {
+            String pre = "class Item(val name: String, val count: Int, val glow: Boolean = false) {\n" +
+                    "  constructor(name: String) : this(name, 9, true)\n" +
+                    "}\n";
+            String body = "val p = Item(\"sword\", 2, glow = true)\n" +
+                    "val q = Item(count = 5, name = \"bow\")\n" +
+                    "val s = Item(\"dagger\")\n" +
+                    "p.name + \":\" + p.count + \":\" + p.glow + \"|\" + q.name + \":\" + q.count + \":\" + q.glow + \"|\" + s.name + \":\" + s.count + \":\" + s.glow";
+            dual(pre + body,
+                 pre + wrap("val p = Item(\"sword\", 2, glow = true)\n" +
+                         "    val q = Item(count = 5, name = \"bow\")\n" +
+                         "    val s = Item(\"dagger\")\n" +
+                         "    return p.name + \":\" + p.count + \":\" + p.glow + \"|\" + q.name + \":\" + q.count + \":\" + q.glow + \"|\" + s.name + \":\" + s.count + \":\" + s.glow"),
+                 "sword:2:true|bow:5:false|dagger:9:true");
+        }
+
+        @Test void testConstructorNamedArgsAcrossReplEvals() {
+            Interpreter interpreter = new Interpreter();
+            interpreter.evalRepl("class Marker(val name: String, val x: Int = 0, val visible: Boolean = false)");
+            NovaValue res = interpreter.evalRepl("val m = Marker(\"dungeon\", visible = true); m.name + \":\" + m.x + \":\" + m.visible");
+            assertEquals("dungeon:0:true", res.asString());
+        }
     }
 
     // ============ 继承 ============
