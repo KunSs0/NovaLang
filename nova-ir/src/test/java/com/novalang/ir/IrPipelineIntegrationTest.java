@@ -300,6 +300,42 @@ class IrPipelineIntegrationTest {
                     "}";
             assertEquals(1, compileAndRun(code));
         }
+
+        @Test
+        @DisplayName("链式 Elvis 结果正确且不指数放大 MIR")
+        void testChainedElvisKeepsMirLinear() throws Exception {
+            StringBuilder body = new StringBuilder("val a: String? = null\nreturn a");
+            for (int i = 0; i < 12; i++) {
+                body.append(" ?: a");
+            }
+            body.append(" ?: \"ok\"");
+            assertEquals("ok", compileAndRun(wrap(body.toString())));
+
+            PassPipeline pipeline = PassPipeline.createDefault();
+            final int[] maxBlocks = {0};
+            pipeline.getMirPasses().add(0, new com.novalang.ir.pass.MirPass() {
+                @Override
+                public String getName() {
+                    return "CaptureElvisMaxBlocks";
+                }
+
+                @Override
+                public com.novalang.ir.mir.MirModule run(com.novalang.ir.mir.MirModule module) {
+                    for (com.novalang.ir.mir.MirClass cls : module.getClasses()) {
+                        for (com.novalang.ir.mir.MirFunction fn : cls.getMethods()) {
+                            maxBlocks[0] = Math.max(maxBlocks[0], fn.getBlocks().size());
+                        }
+                    }
+                    for (com.novalang.ir.mir.MirFunction fn : module.getTopLevelFunctions()) {
+                        maxBlocks[0] = Math.max(maxBlocks[0], fn.getBlocks().size());
+                    }
+                    return module;
+                }
+            });
+            new NovaIrCompiler(pipeline).compile(wrap(body.toString()), "chained-elvis.nova");
+            assertTrue(maxBlocks[0] < 200,
+                    "链式 Elvis 应在 HIR 降级阶段绑定临时变量，MIR 基本块数应保持线性，实际=" + maxBlocks[0]);
+        }
     }
 
     // ============ Peephole (MirPeepholeOptimization) ============

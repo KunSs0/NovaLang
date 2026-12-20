@@ -3473,10 +3473,15 @@ public class HirToMirLowering {
         }
         if (expr instanceof BlockExpr) {
             BlockExpr blockExpr = (BlockExpr) expr;
-            for (Statement stmt : blockExpr.getStatements()) {
-                lowerNode(stmt, builder);
+            blockScopeDepth++;
+            try {
+                for (Statement stmt : blockExpr.getStatements()) {
+                    lowerNode(stmt, builder);
+                }
+                return lowerExpr(blockExpr.getResult(), builder);
+            } finally {
+                blockScopeDepth--;
             }
-            return lowerExpr(blockExpr.getResult(), builder);
         }
         if (expr instanceof RangeExpr) {
             RangeExpr range = (RangeExpr) expr;
@@ -7454,6 +7459,11 @@ public class HirToMirLowering {
         } else if (node instanceof BlockExpr) {
             for (Statement stmt : ((BlockExpr) node).getStatements()) collectAssignedVarNames(stmt, result);
             collectAssignedVarNames(((BlockExpr) node).getResult(), result);
+        } else if (node instanceof ConditionalExpr) {
+            ConditionalExpr cond = (ConditionalExpr) node;
+            collectAssignedVarNames(cond.getCondition(), result);
+            collectAssignedVarNames(cond.getThenExpr(), result);
+            collectAssignedVarNames(cond.getElseExpr(), result);
         } else if (node instanceof BinaryExpr) {
             collectAssignedVarNames(((BinaryExpr) node).getLeft(), result);
             collectAssignedVarNames(((BinaryExpr) node).getRight(), result);

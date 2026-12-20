@@ -1135,15 +1135,9 @@ public class AstToHirLowering implements AstVisitor<AstNode, LoweringContext> {
             return new AssignExpr(node.getLocation(), target, AssignExpr.AssignOp.ASSIGN, value);
         }
 
-        // x ??= v → x = (x != null ? x : v)
+        // x ??= v → 缓存接收者/下标并只读一次目标，仅在为 null 时求值 v 并赋值
         if (node.getOperator() == AssignExpr.AssignOp.NULL_COALESCE) {
-            SourceLocation loc = node.getLocation();
-            Expression targetAgain = lowerExpr(node.getTarget(), ctx);
-            Expression nullCheck = new BinaryExpr(loc, new PrimitiveType(PrimitiveType.Kind.BOOLEAN),
-                    targetAgain, BinaryOp.NE, ctx.nullLiteral(loc));
-            Expression elvis = new ConditionalExpr(loc,nullCheck,
-                    lowerExpr(node.getTarget(), ctx), value);
-            return new AssignExpr(loc, target, AssignExpr.AssignOp.ASSIGN, elvis);
+            return lowerNullCoalesceAssign(node.getLocation(), target, value, ctx);
         }
 
         // 复合赋值 → 简单赋值
@@ -1168,6 +1162,57 @@ public class AstToHirLowering implements AstVisitor<AstNode, LoweringContext> {
         Expression expanded = new BinaryExpr(node.getLocation(), null,
                 lowerExpr(node.getTarget(), ctx), binOp, value);
         return new AssignExpr(node.getLocation(), target, AssignExpr.AssignOp.ASSIGN, expanded);
+    }
+
+    /**
+     * 脱糖空合并赋值 `target ??= value`：
+     * <ul>
+     *   <li>`x ??= v` → `{ val cur = x; if (cur != null) cur else (x = v) }`</li>
+     *   <li>`obj.p ??= v` → `{ val r = obj; val cur = r.p; if (cur != null) cur else (r.p = v) }`</li>
+     *   <li>`a[i] ??= v` → `{ val r = a; val idx = i; val cur = r[idx]; if (cur != null) cur else (r[idx] = v) }`</li>
+     * </ul>
+     * 接收者、下标和当前值均只求值一次，且当前值非空时短路不求值右侧、不回写目标。
+     */
+    private Expression lowerNullCoalesceAssign(SourceLocation loc, Expression target,
+                                               Expression value, LoweringContext ctx) {
+        List<Statement> stmts = new ArrayList<>();
+        Expression readTarget;
+        Expression writeTarget;
+        if (target instanceof Identifier) {
+            Identifier ident = (Identifier) target;
+            readTarget = target;
+            Identifier writeIdent = new Identifier(loc, ident.getName());
+            writeIdent.setHirType(ident.getHirType());
+            writeTarget = writeIdent;
+        } else if (target instanceof MemberExpr) {
+            MemberExpr member = (MemberExpr) target;
+            String recvTmp = ctx.freshTemp();
+            stmts.add(ctx.makeTempVal(loc, recvTmp, null, member.getTarget()));
+            readTarget = new MemberExpr(loc, ctx.tempRef(loc, recvTmp, null), member.getMember());
+            writeTarget = new MemberExpr(loc, ctx.tempRef(loc, recvTmp, null), member.getMember());
+        } else if (target instanceof IndexExpr) {
+            IndexExpr index = (IndexExpr) target;
+            String recvTmp = ctx.freshTemp();
+            String idxTmp = ctx.freshTemp();
+            stmts.add(ctx.makeTempVal(loc, recvTmp, null, index.getTarget()));
+            stmts.add(ctx.makeTempVal(loc, idxTmp, null, index.getIndex()));
+            readTarget = new IndexExpr(loc, ctx.tempRef(loc, recvTmp, null), ctx.tempRef(loc, idxTmp, null));
+            writeTarget = new IndexExpr(loc, ctx.tempRef(loc, recvTmp, null), ctx.tempRef(loc, idxTmp, null));
+        } else {
+            readTarget = target;
+            writeTarget = target;
+        }
+
+        String curTmp = ctx.freshTemp();
+        stmts.add(ctx.makeTempVal(loc, curTmp, null, readTarget));
+
+        Expression checkRef = ctx.tempRef(loc, curTmp, null);
+        Expression valueRef = ctx.tempRef(loc, curTmp, null);
+        Expression nullCheck = new BinaryExpr(loc, new PrimitiveType(PrimitiveType.Kind.BOOLEAN),
+                checkRef, BinaryOp.NE, ctx.nullLiteral(loc));
+        Expression assignExpr = new AssignExpr(loc, writeTarget, AssignExpr.AssignOp.ASSIGN, value);
+
+        return new BlockExpr(loc, stmts, new ConditionalExpr(loc, nullCheck, valueRef, assignExpr));
     }
 
     @Override
@@ -1629,17 +1674,25 @@ public class AstToHirLowering implements AstVisitor<AstNode, LoweringContext> {
 
     /**
      * 脱糖：a ?: b → { val tmp = a; if (tmp != null) tmp else b }
+     * <p>
+     * 左侧表达式先绑定到临时变量，避免在 null 判断与非空返回分支中重复求值，
+     * 也避免链式 Elvis 形成指数级表达式树。
      */
     @Override
     public AstNode visitElvisExpr(ElvisExpr node, LoweringContext ctx) {
         SourceLocation loc = node.getLocation();
         Expression left = lowerExpr(node.getLeft(), ctx);
         Expression right = lowerExpr(node.getRight(), ctx);
+        String tmp = ctx.freshTemp();
+        List<Statement> stmts = new ArrayList<>();
+        stmts.add(ctx.makeTempVal(loc, tmp, null, left));
 
+        Expression checkRef = ctx.tempRef(loc, tmp, null);
+        Expression valueRef = ctx.tempRef(loc, tmp, null);
         Expression nullCheck = new BinaryExpr(loc, new PrimitiveType(PrimitiveType.Kind.BOOLEAN),
-                left, BinaryOp.NE, ctx.nullLiteral(loc));
+                checkRef, BinaryOp.NE, ctx.nullLiteral(loc));
 
-        return new ConditionalExpr(loc,nullCheck, left, right);
+        return new BlockExpr(loc, stmts, new ConditionalExpr(loc, nullCheck, valueRef, right));
     }
 
     /**
