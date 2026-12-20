@@ -1263,6 +1263,19 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
         return null;
     }
 
+    private String formatMissingJavaConstructorMessage(String typeName, List<NovaType> argTypes) {
+        StringBuilder sb = new StringBuilder("No matching Java constructor found for '")
+                .append(typeName)
+                .append("' with arguments (");
+        for (int i = 0; i < argTypes.size(); i++) {
+            if (i > 0) sb.append(", ");
+            NovaType argType = argTypes.get(i);
+            sb.append(argType != null ? argType.toDisplayString() : "unknown");
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
     private List<NovaType> analyzedCallArgumentTypes(CallExpr node) {
         List<NovaType> types = new ArrayList<NovaType>();
         if (node == null) return types;
@@ -4059,7 +4072,7 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                         setNovaType(node, importedType.withNullable(false));
                     } else {
                         checker.addDiagnostic(SemanticDiagnostic.Severity.ERROR,
-                                "No matching Java constructor found for '" + funcName + "'",
+                                formatMissingJavaConstructorMessage(funcName, analyzedCallArgumentTypes(node)),
                                 node);
                     }
                 } else if (funcSym.getKind() == SymbolKind.IMPORT
@@ -4125,7 +4138,7 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                             setNovaType(node, typeCallee.withNullable(false));
                         } else {
                             checker.addDiagnostic(SemanticDiagnostic.Severity.ERROR,
-                                    "No matching Java constructor found for '" + funcName + "'",
+                                    formatMissingJavaConstructorMessage(funcName, analyzedCallArgumentTypes(node)),
                                     node);
                         }
                     } else if (typeCallee instanceof ClassNovaType) {
@@ -4303,7 +4316,7 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
                             setNovaType(node, nestedJavaType.withNullable(false));
                         } else {
                             checker.addDiagnostic(SemanticDiagnostic.Severity.ERROR,
-                                    "No matching Java constructor found for '" + memberCallee.getMember() + "'",
+                                    formatMissingJavaConstructorMessage(memberCallee.getMember(), analyzedCallArgumentTypes(node)),
                                     node);
                         }
                     } else {

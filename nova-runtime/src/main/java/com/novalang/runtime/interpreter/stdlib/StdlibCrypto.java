@@ -14,20 +14,20 @@ public final class StdlibCrypto {
 
     public static void register(Environment env, Interpreter interp) {
         env.defineVal("md5", NovaNativeFunction.create("md5",
-                v -> NovaString.of((String) StdlibCryptoCompiled.md5(v.asString()))));
+                v -> NovaString.of(StdlibCryptoCompiled.md5(v.asString()))));
         env.defineVal("sha1", NovaNativeFunction.create("sha1",
-                v -> NovaString.of((String) StdlibCryptoCompiled.sha1(v.asString()))));
+                v -> NovaString.of(StdlibCryptoCompiled.sha1(v.asString()))));
         env.defineVal("sha256", NovaNativeFunction.create("sha256",
-                v -> NovaString.of((String) StdlibCryptoCompiled.sha256(v.asString()))));
+                v -> NovaString.of(StdlibCryptoCompiled.sha256(v.asString()))));
         env.defineVal("uuid", NovaNativeFunction.create("uuid",
-                () -> NovaString.of((String) StdlibCryptoCompiled.uuid())));
+                () -> NovaString.of(StdlibCryptoCompiled.uuid())));
         env.defineVal("uuidFromString", NovaNativeFunction.create("uuidFromString",
-                v -> NovaString.of((String) StdlibCryptoCompiled.uuidFromString(v.asString()))));
+                v -> NovaString.of(StdlibCryptoCompiled.uuidFromString(v.asString()))));
         env.defineVal("simpleUUID", NovaNativeFunction.create("simpleUUID",
-                () -> NovaString.of((String) StdlibCryptoCompiled.simpleUUID())));
+                () -> NovaString.of(StdlibCryptoCompiled.simpleUUID())));
         env.defineVal("snowflakeId", NovaNativeFunction.create("snowflakeId",
-                () -> com.novalang.runtime.NovaLong.of((Long) StdlibCryptoCompiled.snowflakeId())));
+                () -> com.novalang.runtime.NovaLong.of(StdlibCryptoCompiled.snowflakeId())));
         env.defineVal("nanoId", NovaNativeFunction.create("nanoId",
-                v -> NovaString.of((String) StdlibCryptoCompiled.nanoId(v.toJavaValue()))));
+                v -> NovaString.of(StdlibCryptoCompiled.nanoId(v.toJavaValue()))));
     }
 }

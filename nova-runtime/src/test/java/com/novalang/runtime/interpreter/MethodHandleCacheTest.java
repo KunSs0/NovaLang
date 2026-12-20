@@ -437,4 +437,34 @@ class MethodHandleCacheTest {
             assertEquals(100.0, result);
         }
     }
+
+    public static class UuidCtorHelper {
+        public UuidCtorHelper(java.util.UUID id, String item, String op,
+                              java.util.List<String> records,
+                              java.util.Map<String, String> extras,
+                              Object snapshot) {
+        }
+    }
+
+    @Nested
+    @DisplayName("构造器诊断信息")
+    class ConstructorDiagnosticsTests {
+
+        @Test
+        @DisplayName("构造器未匹配时异常应包含实参类型与候选构造器签名")
+        void testConstructorNotFoundIncludesArgTypesAndCandidates() {
+            NovaRuntimeException ex = assertThrows(NovaRuntimeException.class, () ->
+                    cache.newInstance(
+                            UuidCtorHelper.class,
+                            new Object[]{"not-a-uuid", "item", "op", java.util.Collections.emptyList(), java.util.Collections.emptyMap(), null}
+                    ));
+            String msg = ex.getMessage();
+            assertNotNull(msg);
+            assertTrue(msg.contains("Constructor not found:"), msg);
+            assertTrue(msg.contains("String, String, String"), msg);
+            assertTrue(msg.contains("null"), msg);
+            assertTrue(msg.contains("candidates:"), msg);
+            assertTrue(msg.contains("java.util.UUID"), msg);
+        }
+    }
 }

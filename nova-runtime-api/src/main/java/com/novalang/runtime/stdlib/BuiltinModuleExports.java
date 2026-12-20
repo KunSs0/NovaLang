@@ -80,6 +80,15 @@ public final class BuiltinModuleExports {
         registerFunction(LANG_DOT + "test", "assertThrows", 1, "String");
         registerFunction(LANG_DOT + "test", "assertContains", 2, "Unit");
         registerFunction(LANG_DOT + "test", "assertFails", 1, "Unit");
+
+        registerFunction(LANG_DOT + "crypto", "md5", 1, "String");
+        registerFunction(LANG_DOT + "crypto", "sha1", 1, "String");
+        registerFunction(LANG_DOT + "crypto", "sha256", 1, "String");
+        registerFunction(LANG_DOT + "crypto", "uuid", 0, "String");
+        registerFunction(LANG_DOT + "crypto", "uuidFromString", 1, "String");
+        registerFunction(LANG_DOT + "crypto", "simpleUUID", 0, "String");
+        registerFunction(LANG_DOT + "crypto", "snowflakeId", 0, "Long");
+        registerFunction(LANG_DOT + "crypto", "nanoId", 1, "String");
     }
 
     private BuiltinModuleExports() {}

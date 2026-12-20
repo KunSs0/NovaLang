@@ -185,6 +185,7 @@ public class HirToMirLowering {
 
     // 内置模块函数：函数名 → "jvmOwner|jvmMethodName|jvmDescriptor"
     private final Map<String, String> builtinModuleFunctions = new HashMap<>();
+    private final Map<String, MirType> builtinModuleFunctionReturnTypes = new HashMap<>();
 
     // JSR-223 脚本模式：未解析变量通过 NovaScriptContext 读取，main() 返回 Object
     private boolean scriptMode = false;
@@ -4899,14 +4900,26 @@ public class HirToMirLowering {
         for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
             int mod = m.getModifiers();
             if (!java.lang.reflect.Modifier.isPublic(mod) || !java.lang.reflect.Modifier.isStatic(mod)) continue;
-            if (m.getReturnType() != Object.class) continue;
+            Class<?> returnType = m.getReturnType();
+            if (returnType.isPrimitive() || returnType.isArray()) continue;
+            Class<?>[] paramTypes = m.getParameterTypes();
+            boolean allObjectParams = true;
+            for (Class<?> paramType : paramTypes) {
+                if (paramType != Object.class) {
+                    allObjectParams = false;
+                    break;
+                }
+            }
+            if (!allObjectParams) continue;
             String name = m.getName();
             if (symbol != null && !name.equals(symbol)) continue;
-            int paramCount = m.getParameterCount();
+            int paramCount = paramTypes.length;
+            String returnInternalName = returnType.getName().replace('.', '/');
             StringBuilder desc = new StringBuilder("(");
             for (int i = 0; i < paramCount; i++) desc.append("Ljava/lang/Object;");
-            desc.append(")Ljava/lang/Object;");
+            desc.append(")L").append(returnInternalName).append(";");
             builtinModuleFunctions.put(name, moduleClass + "|" + name + "|" + desc);
+            builtinModuleFunctionReturnTypes.put(name, MirType.ofObject(returnInternalName));
         }
     }
 
@@ -4914,8 +4927,9 @@ public class HirToMirLowering {
         String extra = builtinModuleFunctions.get(name);
         if (extra == null) return -1;
         int[] args = lowerArgs(expr.getArgs(), builder);
-        return builder.emitInvokeStatic(extra, args,
-                MirType.ofObject("java/lang/Object"), expr.getLocation());
+        MirType returnType = builtinModuleFunctionReturnTypes.getOrDefault(
+                name, MirType.ofObject("java/lang/Object"));
+        return builder.emitInvokeStatic(extra, args, returnType, expr.getLocation());
     }
 
     /** StdlibRegistry NativeFunction → INVOKESTATIC。返回 -1 表示不匹配 */

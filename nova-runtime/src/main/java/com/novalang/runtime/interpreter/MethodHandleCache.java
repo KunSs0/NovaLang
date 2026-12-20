@@ -602,7 +602,23 @@ public final class MethodHandleCache {
         Class<?>[] argTypes = getArgTypes(args);
         MethodHandle mh = findConstructor(clazz, argTypes);
         if (mh == null) {
-            throw new NovaRuntimeException("Constructor not found: " + clazz.getName());
+            StringBuilder sb = new StringBuilder("Constructor not found: ")
+                    .append(clazz.getName()).append('(');
+            for (int i = 0; i < argTypes.length; i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(argTypes[i] != null ? argTypes[i].getSimpleName() : "null");
+            }
+            sb.append(')');
+            java.lang.reflect.Constructor<?>[] constructors = clazz.getConstructors();
+            if (constructors.length > 0) {
+                sb.append(" | candidates: ");
+                for (java.lang.reflect.Constructor<?> ctor : constructors) {
+                    sb.append(ctor.toGenericString()).append("; ");
+                }
+            } else {
+                sb.append(" | no public constructor found on ").append(clazz.getName());
+            }
+            throw new NovaRuntimeException(sb.toString());
         }
         switch (args.length) {
             case 0: return mh.invoke();

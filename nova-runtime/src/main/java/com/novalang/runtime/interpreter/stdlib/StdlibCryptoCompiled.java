@@ -15,38 +15,38 @@ public final class StdlibCryptoCompiled {
 
     private StdlibCryptoCompiled() {}
 
-    public static Object md5(Object text) {
+    public static String md5(Object text) {
         return hash("MD5", str(text));
     }
 
-    public static Object sha1(Object text) {
+    public static String sha1(Object text) {
         return hash("SHA-1", str(text));
     }
 
-    public static Object sha256(Object text) {
+    public static String sha256(Object text) {
         return hash("SHA-256", str(text));
     }
 
-    public static Object uuid() {
+    public static String uuid() {
         return UUID.randomUUID().toString();
     }
 
-    public static Object uuidFromString(Object text) {
+    public static String uuidFromString(Object text) {
         return UUID.nameUUIDFromBytes(str(text).getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     /** 无连字符 UUID */
-    public static Object simpleUUID() {
+    public static String simpleUUID() {
         return UUID.randomUUID().toString().replace("-", "");
     }
 
     /** 雪花 ID（基于时间戳 + 机器标识 + 序列号） */
-    public static Object snowflakeId() {
+    public static Long snowflakeId() {
         return SnowflakeIdGen.INSTANCE.nextId();
     }
 
     /** NanoID — URL 友好短 ID */
-    public static Object nanoId(Object length) {
+    public static String nanoId(Object length) {
         int len = ((Number) length).intValue();
         java.security.SecureRandom random = new java.security.SecureRandom();
         char[] alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_".toCharArray();
