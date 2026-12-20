@@ -123,4 +123,29 @@ class CompilationGenericSignatureTest {
             assertEquals("nested|global|global|2|1", program.call("verify"));
         }
     }
+
+    @Test
+    @DisplayName("跨编译组 Object 返回签名保持动态语义，可继续传入具体类型参数")
+    void crossGroupRawObjectReturnKeepsDynamicCompatibility() throws Exception {
+        CompilationTestSupport.write(root, "api.nova",
+                "object LegacyPayloadBridge {\n"
+                        + "    fun payload(): Any {\n"
+                        + "        return \"payload\"\n"
+                        + "    }\n"
+                        + "}\n");
+
+        Path entry = CompilationTestSupport.write(root, "consumer.nova",
+                "import \"./api\"\n"
+                        + "fun readLength(text: String): Int {\n"
+                        + "    return text.length\n"
+                        + "}\n"
+                        + "fun consume(): Int {\n"
+                        + "    return readLength(LegacyPayloadBridge.payload())\n"
+                        + "}\n");
+
+        try (CompiledNova program = new Nova().compileToBytecode(entry)) {
+            program.run();
+            assertEquals(7, program.call("consume"));
+        }
+    }
 }

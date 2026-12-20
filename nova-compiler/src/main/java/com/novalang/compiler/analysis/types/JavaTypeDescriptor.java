@@ -589,7 +589,8 @@ public final class JavaTypeDescriptor {
                                                  List<NovaTypeArgument> typeArgs,
                                                  boolean nullable) {
         if ("java/lang/Object".equals(internalName)) {
-            return NovaTypes.ANY.withNullable(nullable);
+            // 与 novaTypeFromDescriptor 的旧行为一致：原始 Object 签名表示动态值，不能收窄成严格 Any。
+            return NovaTypes.DYNAMIC.withNullable(nullable);
         }
         if ("java/lang/String".equals(internalName)) {
             return NovaTypes.STRING.withNullable(nullable);
