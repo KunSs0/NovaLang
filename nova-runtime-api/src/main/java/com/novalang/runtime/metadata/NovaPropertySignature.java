@@ -15,4 +15,7 @@ public @interface NovaPropertySignature {
 
     /** @return 属性是否可空 */
     boolean nullable() default false;
+
+    /** @return 保留泛型实参、通配符与可空性的扩展签名，空串表示沿用 {@link #type()} */
+    String genericType() default "";
 }

@@ -148,11 +148,7 @@ public class MirCodeGenerator {
             String desc = field.getType().getFieldDescriptor();
             FieldVisitor fieldVisitor = cw.visitField(
                     fieldAccess, field.getName(), desc, null, null);
-            AnnotationVisitor propertySignature = fieldVisitor.visitAnnotation(
-                    Type.getDescriptor(NovaPropertySignature.class), true);
-            propertySignature.visit("type", field.getType().getDescriptor());
-            propertySignature.visit("nullable", Boolean.valueOf(field.getType().isNullable()));
-            propertySignature.visitEnd();
+            writePropertySignature(fieldVisitor, field.getType());
             fieldVisitor.visitEnd();
         }
 
@@ -259,7 +255,10 @@ public class MirCodeGenerator {
         for (MirField field : module.getTopLevelFields()) {
             int fieldAccess = ACC_PUBLIC | ACC_STATIC;
             if (field.getModifiers().contains(Modifier.FINAL)) fieldAccess |= ACC_FINAL;
-            cw.visitField(fieldAccess, field.getName(), "Ljava/lang/Object;", null, null);
+            FieldVisitor fieldVisitor = cw.visitField(
+                    fieldAccess, field.getName(), "Ljava/lang/Object;", null, null);
+            writePropertySignature(fieldVisitor, field.getType());
+            fieldVisitor.visitEnd();
         }
 
         // 默认构造器
@@ -325,8 +324,10 @@ public class MirCodeGenerator {
 
     /** 将宿主原生参数装箱后交给 MIR 方法体，并按宿主描述符还原返回类型。 */
     private void generateBoxedOverrideBridge(ClassWriter cw, int access, String name, String descriptor,
-                                              String bodyName, String bodyDescriptor, String owner, boolean isStatic) {
+                                              String bodyName, String bodyDescriptor, String owner, boolean isStatic,
+                                              MirFunction func) {
         MethodVisitor mv = cw.visitMethod(access, name, descriptor, null, null);
+        writeFunctionSignature(mv, func);
         mv.visitCode();
         int slot = isStatic ? 0 : 1;
         if (!isStatic) {
@@ -364,8 +365,10 @@ public class MirCodeGenerator {
 
     /** 将同名重载的具体引用参数转发给 Object 参数的 MIR 方法体。 */
     private void generateReferenceOverloadBridge(ClassWriter cw, int access, String name, String descriptor,
-                                                  String bodyName, String bodyDescriptor, String owner, boolean isStatic) {
+                                                  String bodyName, String bodyDescriptor, String owner, boolean isStatic,
+                                                  MirFunction func) {
         MethodVisitor mv = cw.visitMethod(access, name, descriptor, null, null);
+        writeFunctionSignature(mv, func);
         mv.visitCode();
         int slot = isStatic ? 0 : 1;
         if (!isStatic) {
@@ -402,27 +405,30 @@ public class MirCodeGenerator {
                 ? func.getOverrideDescriptor() : buildMethodDescriptor(func);
         String emittedName = func.getName();
         boolean boxedOverrideBody = false;
+        boolean bridgedEntry = false;
         if (func.getOverloadDescriptor() != null && !emittedName.startsWith("<")
                 && classKind != ClassKind.INTERFACE) {
             String bodyName = "$nova$overload$" + emittedName + "$" + func.getOverloadIndex();
             String bodyDescriptor = buildMethodDescriptor(func);
             generateReferenceOverloadBridge(cw, access, emittedName, func.getOverloadDescriptor(), bodyName,
-                    bodyDescriptor, ownerClass, isStatic);
+                    bodyDescriptor, ownerClass, isStatic, func);
             emittedName = bodyName;
             desc = bodyDescriptor;
             access = (access & ~ACC_PUBLIC) | ACC_PRIVATE | ACC_SYNTHETIC;
             // 若 HIR 同时记录了原生描述符，私有方法体仍是 Object 参数，必须拆箱 int 局部变量。
             boxedOverrideBody = true;
+            bridgedEntry = true;
         } else if (func.getOverrideDescriptor() != null && !emittedName.startsWith("<")
                 && classKind != ClassKind.INTERFACE && needsBoxedOverrideBody(desc)) {
             // MIR 局部变量按单槽 Object 编号；J/D/F 原生入口先桥接，不能直接套用该局部变量表。
             String bodyName = "$nova$override$" + emittedName;
             String bodyDescriptor = buildMethodDescriptor(func);
-            generateBoxedOverrideBridge(cw, access, emittedName, desc, bodyName, bodyDescriptor, ownerClass, isStatic);
+            generateBoxedOverrideBridge(cw, access, emittedName, desc, bodyName, bodyDescriptor, ownerClass, isStatic, func);
             emittedName = bodyName;
             desc = bodyDescriptor;
             access = (access & ~ACC_PUBLIC) | ACC_PRIVATE | ACC_SYNTHETIC;
             boxedOverrideBody = true;
+            bridgedEntry = true;
         }
         this.currentMethodDesc = desc;
         this.currentSuperClass = superClass;
@@ -432,29 +438,15 @@ public class MirCodeGenerator {
                 && !"<init>".equals(func.getName()) && !"<clinit>".equals(func.getName())
                 && isAbstractBody(func)) {
             MethodVisitor mv = cw.visitMethod(access | ACC_ABSTRACT, func.getName(), desc, null, null);
+            writeFunctionSignature(mv, func);
             mv.visitEnd();
             return;
         }
 
         MethodVisitor mv = cw.visitMethod(access, emittedName, desc, null, null);
 
-        if (!"<init>".equals(func.getName()) && !"<clinit>".equals(func.getName())) {
-            AnnotationVisitor signature = mv.visitAnnotation(
-                    Type.getDescriptor(NovaFunctionSignature.class), true);
-            signature.visit("returnType", func.getReturnType().getDescriptor());
-            signature.visit("returnNullable", Boolean.valueOf(func.getReturnType().isNullable()));
-            AnnotationVisitor parameterTypes = signature.visitArray("parameterTypes");
-            for (com.novalang.ir.mir.MirParam parameter : func.getParams()) {
-                parameterTypes.visit(null, parameter.getType().getDescriptor());
-            }
-            parameterTypes.visitEnd();
-            AnnotationVisitor parameterNullable = signature.visitArray("parameterNullable");
-            for (com.novalang.ir.mir.MirParam parameter : func.getParams()) {
-                parameterNullable.visit(null, Boolean.valueOf(parameter.getType().isNullable()));
-            }
-            parameterNullable.visitEnd();
-            signature.visit("vararg", Boolean.valueOf(func.isVararg()));
-            signature.visitEnd();
+        if (!bridgedEntry && !"<init>".equals(func.getName()) && !"<clinit>".equals(func.getName())) {
+            writeFunctionSignature(mv, func);
         }
 
         // 写入 MethodParameters 属性（必须在 visitCode 之前）
@@ -3194,11 +3186,7 @@ public class MirCodeGenerator {
             String desc = field.getType().getFieldDescriptor();
             FieldVisitor fieldVisitor = cw.visitField(
                     fieldAccess, field.getName(), desc, null, null);
-            AnnotationVisitor signature = fieldVisitor.visitAnnotation(
-                    Type.getDescriptor(NovaPropertySignature.class), true);
-            signature.visit("type", field.getType().getDescriptor());
-            signature.visit("nullable", Boolean.valueOf(field.getType().isNullable()));
-            signature.visitEnd();
+            writePropertySignature(fieldVisitor, field.getType());
             fieldVisitor.visitEnd();
         }
 
@@ -3789,6 +3777,52 @@ public class MirCodeGenerator {
     /**
      * 通过反射查找 Java 类构造器描述符。
      */
+    /**
+     * 为生成的字段写入 Nova 属性签名注解（含完整泛型签名）。
+     */
+    private void writePropertySignature(FieldVisitor fieldVisitor, MirType type) {
+        if (fieldVisitor == null || type == null) {
+            return;
+        }
+        AnnotationVisitor signature = fieldVisitor.visitAnnotation(
+                Type.getDescriptor(NovaPropertySignature.class), true);
+        signature.visit("type", type.getDescriptor());
+        signature.visit("nullable", Boolean.valueOf(type.isNullable()));
+        signature.visit("genericType", type.getSignature());
+        signature.visitEnd();
+    }
+
+    /**
+     * 为生成的方法/函数写入 Nova 函数签名注解（含完整泛型参数与返回签名）。
+     */
+    private void writeFunctionSignature(MethodVisitor mv, MirFunction func) {
+        if (mv == null || func == null) {
+            return;
+        }
+        AnnotationVisitor signature = mv.visitAnnotation(
+                Type.getDescriptor(NovaFunctionSignature.class), true);
+        signature.visit("returnType", func.getReturnType().getDescriptor());
+        signature.visit("returnNullable", Boolean.valueOf(func.getReturnType().isNullable()));
+        signature.visit("genericReturnType", func.getReturnType().getSignature());
+        AnnotationVisitor parameterTypes = signature.visitArray("parameterTypes");
+        for (com.novalang.ir.mir.MirParam parameter : func.getParams()) {
+            parameterTypes.visit(null, parameter.getType().getDescriptor());
+        }
+        parameterTypes.visitEnd();
+        AnnotationVisitor parameterNullable = signature.visitArray("parameterNullable");
+        for (com.novalang.ir.mir.MirParam parameter : func.getParams()) {
+            parameterNullable.visit(null, Boolean.valueOf(parameter.getType().isNullable()));
+        }
+        parameterNullable.visitEnd();
+        AnnotationVisitor genericParameterTypes = signature.visitArray("genericParameterTypes");
+        for (com.novalang.ir.mir.MirParam parameter : func.getParams()) {
+            genericParameterTypes.visit(null, parameter.getType().getSignature());
+        }
+        genericParameterTypes.visitEnd();
+        signature.visit("vararg", Boolean.valueOf(func.isVararg()));
+        signature.visitEnd();
+    }
+
     private String resolveJavaCtorDesc(String internalName, int argCount) {
         try {
             Class<?> cls = Class.forName(internalName.replace('/', '.'), false,

@@ -223,7 +223,15 @@ public final class ContractEngine {
 
     public NovaType inferMemberCallType(MemberExpr memberExpr, NovaType receiverType,
                                         List<NovaType> argumentTypes, List<LambdaExpr> lambdas, List<NovaType> lambdaResults) {
-        NovaContract contract = lookupMemberContract(receiverType, memberExpr);
+        if (memberExpr == null) {
+            return null;
+        }
+        return inferMemberCallType(memberExpr.getMember(), receiverType, argumentTypes, lambdas, lambdaResults);
+    }
+
+    public NovaType inferMemberCallType(String memberName, NovaType receiverType,
+                                        List<NovaType> argumentTypes, List<LambdaExpr> lambdas, List<NovaType> lambdaResults) {
+        NovaContract contract = lookupMemberContract(receiverType, memberName);
         if (contract == null) {
             return null;
         }
@@ -236,11 +244,16 @@ public final class ContractEngine {
     }
 
     private NovaContract lookupMemberContract(NovaType receiverType, MemberExpr memberExpr) {
-        if (receiverType == null || memberExpr == null) return null;
+        if (memberExpr == null) return null;
+        return lookupMemberContract(receiverType, memberExpr.getMember());
+    }
+
+    private NovaContract lookupMemberContract(NovaType receiverType, String memberName) {
+        if (receiverType == null || memberName == null) return null;
         String baseType = baseType(receiverType.getTypeName());
-        NovaContract contract = StdlibContractMetadata.memberContract(baseType, memberExpr.getMember());
+        NovaContract contract = StdlibContractMetadata.memberContract(baseType, memberName);
         if (contract == null) {
-            contract = StdlibContractMetadata.memberContract("Any", memberExpr.getMember());
+            contract = StdlibContractMetadata.memberContract("Any", memberName);
         }
         return contract;
     }

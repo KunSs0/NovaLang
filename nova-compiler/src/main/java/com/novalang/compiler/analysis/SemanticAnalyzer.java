@@ -5319,9 +5319,35 @@ public final class SemanticAnalyzer implements AstVisitor<Void, Void> {
         NovaType nonNullReceiverType = receiverType.withNullable(false);
         NovaType resultType = null;
 
-        NovaType registryMemberType = inference.lookupMemberType(nonNullReceiverType, node.getMember());
-        if (registryMemberType != null) {
-            resultType = registryMemberType;
+        NovaType contractType;
+        if (node.isMethodCall()) {
+            List<LambdaExpr> lambdas = new ArrayList<LambdaExpr>();
+            List<NovaType> argumentTypes = new ArrayList<NovaType>();
+            if (node.getArgs() != null) {
+                for (CallExpr.Argument arg : node.getArgs()) {
+                    if (arg.getValue() instanceof LambdaExpr) {
+                        lambdas.add((LambdaExpr) arg.getValue());
+                    } else {
+                        argumentTypes.add(getNovaType(arg.getValue()));
+                    }
+                }
+            }
+            List<NovaType> lambdaResults = new ArrayList<NovaType>();
+            for (LambdaExpr lambda : lambdas) {
+                lambdaResults.add(inferLambdaResultType(lambda));
+            }
+            contractType = contractEngine.inferMemberCallType(
+                    node.getMember(), nonNullReceiverType, argumentTypes, lambdas, lambdaResults);
+        } else {
+            contractType = contractEngine.inferMemberAccessType(nonNullReceiverType, node.getMember());
+        }
+        if (contractType != null) {
+            resultType = contractType;
+        } else {
+            NovaType registryMemberType = inference.lookupMemberType(nonNullReceiverType, node.getMember());
+            if (registryMemberType != null) {
+                resultType = registryMemberType;
+            }
         }
 
         if (nonNullReceiverType instanceof JavaClassNovaType) {

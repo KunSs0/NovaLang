@@ -21,11 +21,17 @@ public @interface NovaFunctionSignature {
     /** @return 返回类型是否可空 */
     boolean returnNullable() default false;
 
+    /** @return 保留泛型实参与可空性的返回类型签名，空串表示沿用 {@link #returnType()} */
+    String genericReturnType() default "";
+
     /** @return 声明参数类型的 JVM 描述符 */
     String[] parameterTypes();
 
     /** @return 各参数类型是否可空 */
     boolean[] parameterNullable();
+
+    /** @return 保留泛型实参与可空性的各参数类型签名，空数组表示沿用 {@link #parameterTypes()} */
+    String[] genericParameterTypes() default {};
 
     /** @return 最后一个参数是否为 vararg */
     boolean vararg() default false;

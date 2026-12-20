@@ -186,7 +186,7 @@ public final class JavaTypeDescriptor {
                     javaClass, receiverTypeArguments);
             NovaPropertySignature signature = field.getAnnotation(NovaPropertySignature.class);
             if (signature != null) {
-                return novaTypeFromDescriptor(signature.type(), signature.nullable());
+                return novaTypeFromPropertySignature(signature);
             }
             return toNovaType(field.getGenericType(), typeBindings);
         } catch (NoSuchFieldException ignored) {
@@ -511,15 +511,18 @@ public final class JavaTypeDescriptor {
             }
             List<NovaType> parameterTypes = new ArrayList<NovaType>();
             boolean[] nullableParameters = signature.parameterNullable();
+            String[] genericParameters = signature.genericParameterTypes();
             int parameterIndex = 0;
             for (String descriptor : signature.parameterTypes()) {
                 boolean nullable = parameterIndex < nullableParameters.length
                         && nullableParameters[parameterIndex];
-                parameterTypes.add(novaTypeFromDescriptor(descriptor, nullable));
+                String genericParam = parameterIndex < genericParameters.length
+                        ? genericParameters[parameterIndex] : "";
+                parameterTypes.add(novaTypeFromSignature(genericParam, descriptor, nullable));
                 parameterIndex++;
             }
-            NovaType returnType = novaTypeFromDescriptor(
-                    signature.returnType(), signature.returnNullable());
+            NovaType returnType = novaTypeFromSignature(
+                    signature.genericReturnType(), signature.returnType(), signature.returnNullable());
             overloads.add(new JavaExecutableDescriptor(
                     parameterTypes, returnType, signature.vararg()));
         }
@@ -557,6 +560,196 @@ public final class JavaTypeDescriptor {
             }
         }
         return null;
+    }
+
+    private NovaType novaTypeFromPropertySignature(NovaPropertySignature signature) {
+        return novaTypeFromSignature(signature.genericType(), signature.type(), signature.nullable());
+    }
+
+    private NovaType novaTypeFromSignature(String genericSignature, String descriptor, boolean nullable) {
+        if (genericSignature != null && !genericSignature.isEmpty()) {
+            NovaType parsed = parseNovaSignature(genericSignature);
+            if (parsed != null) {
+                return nullable ? parsed.withNullable(true) : parsed;
+            }
+        }
+        return novaTypeFromDescriptor(descriptor, nullable);
+    }
+
+    private NovaType parseNovaSignature(String raw) {
+        NovaSignatureParser parser = new NovaSignatureParser(raw);
+        NovaType parsed = parser.parseType();
+        if (parsed != null && parser.isComplete()) {
+            return parsed;
+        }
+        return null;
+    }
+
+    private static NovaType resolveNovaClassType(String internalName,
+                                                 List<NovaTypeArgument> typeArgs,
+                                                 boolean nullable) {
+        if ("java/lang/Object".equals(internalName)) {
+            return NovaTypes.ANY.withNullable(nullable);
+        }
+        if ("java/lang/String".equals(internalName)) {
+            return NovaTypes.STRING.withNullable(nullable);
+        }
+        if ("java/lang/Integer".equals(internalName)) {
+            return NovaTypes.INT.withNullable(nullable);
+        }
+        if ("java/lang/Long".equals(internalName)) {
+            return NovaTypes.LONG.withNullable(nullable);
+        }
+        if ("java/lang/Float".equals(internalName)) {
+            return NovaTypes.FLOAT.withNullable(nullable);
+        }
+        if ("java/lang/Double".equals(internalName)) {
+            return NovaTypes.DOUBLE.withNullable(nullable);
+        }
+        if ("java/lang/Boolean".equals(internalName)) {
+            return NovaTypes.BOOLEAN.withNullable(nullable);
+        }
+        if ("java/lang/Character".equals(internalName)) {
+            return NovaTypes.CHAR.withNullable(nullable);
+        }
+        if ("java/util/Map".equals(internalName)) {
+            return new ClassNovaType("Map", typeArgs, nullable);
+        }
+        if ("java/util/List".equals(internalName)) {
+            return new ClassNovaType("List", typeArgs, nullable);
+        }
+        if ("java/util/Set".equals(internalName)) {
+            return new ClassNovaType("Set", typeArgs, nullable);
+        }
+        if ("Array".equals(internalName)) {
+            return new ClassNovaType("Array", typeArgs, nullable);
+        }
+        String qualifiedName = internalName.replace('/', '.');
+        JavaTypeDescriptor resolved = JavaTypeOracle.get().resolve(qualifiedName);
+        if (resolved != null) {
+            return new JavaClassNovaType(resolved, typeArgs, nullable);
+        }
+        return NovaTypes.DYNAMIC.withNullable(nullable);
+    }
+
+    private static final class NovaSignatureParser {
+        private final String input;
+        private int pos;
+
+        NovaSignatureParser(String input) {
+            this.input = input;
+            this.pos = 0;
+        }
+
+        boolean isComplete() {
+            return pos == input.length();
+        }
+
+        NovaType parseType() {
+            if (pos >= input.length()) {
+                return null;
+            }
+            char c = input.charAt(pos);
+            if (c == '~') {
+                pos++;
+                boolean nullable = consumeOptionalNullable();
+                return NovaTypes.DYNAMIC.withNullable(nullable);
+            }
+            if (c == '*') {
+                pos++;
+                consumeOptionalNullable();
+                return NovaTypes.ANY.withNullable(true);
+            }
+            if (c == 'V') {
+                pos++;
+                return NovaTypes.UNIT;
+            }
+            if (c == 'I' || c == 'J' || c == 'F' || c == 'D' || c == 'Z' || c == 'C') {
+                pos++;
+                boolean nullable = consumeOptionalNullable();
+                switch (c) {
+                    case 'I': return NovaTypes.INT.withNullable(nullable);
+                    case 'J': return NovaTypes.LONG.withNullable(nullable);
+                    case 'F': return NovaTypes.FLOAT.withNullable(nullable);
+                    case 'D': return NovaTypes.DOUBLE.withNullable(nullable);
+                    case 'Z': return NovaTypes.BOOLEAN.withNullable(nullable);
+                    case 'C': return NovaTypes.CHAR.withNullable(nullable);
+                    default:  return null;
+                }
+            }
+            if (c == '[') {
+                pos++;
+                NovaType elem = parseType();
+                if (elem == null) {
+                    return null;
+                }
+                boolean nullable = consumeOptionalNullable();
+                return new ClassNovaType("Array",
+                        Collections.singletonList(NovaTypeArgument.invariant(elem)), nullable);
+            }
+            if (c == 'L') {
+                pos++;
+                int nameStart = pos;
+                while (pos < input.length()) {
+                    char ch = input.charAt(pos);
+                    if (ch == '<' || ch == ';') {
+                        break;
+                    }
+                    pos++;
+                }
+                if (pos >= input.length() || pos == nameStart) {
+                    return null;
+                }
+                String internalName = input.substring(nameStart, pos);
+                List<NovaTypeArgument> typeArgs = Collections.emptyList();
+                if (input.charAt(pos) == '<') {
+                    pos++;
+                    List<NovaTypeArgument> parsedArgs = new ArrayList<NovaTypeArgument>();
+                    while (pos < input.length() && input.charAt(pos) != '>') {
+                        NovaTypeArgument arg = parseTypeArgument();
+                        if (arg == null) {
+                            return null;
+                        }
+                        parsedArgs.add(arg);
+                    }
+                    if (pos >= input.length() || input.charAt(pos) != '>') {
+                        return null;
+                    }
+                    pos++;
+                    typeArgs = parsedArgs;
+                }
+                if (pos >= input.length() || input.charAt(pos) != ';') {
+                    return null;
+                }
+                pos++;
+                boolean nullable = consumeOptionalNullable();
+                return resolveNovaClassType(internalName, typeArgs, nullable);
+            }
+            return null;
+        }
+
+        private NovaTypeArgument parseTypeArgument() {
+            if (pos >= input.length()) {
+                return null;
+            }
+            if (input.charAt(pos) == '*') {
+                pos++;
+                return NovaTypeArgument.wildcard();
+            }
+            NovaType argType = parseType();
+            if (argType == null) {
+                return null;
+            }
+            return NovaTypeArgument.invariant(argType);
+        }
+
+        private boolean consumeOptionalNullable() {
+            if (pos < input.length() && input.charAt(pos) == '?') {
+                pos++;
+                return true;
+            }
+            return false;
+        }
     }
 
     private NovaType novaTypeFromDescriptor(String descriptor, boolean nullable) {
@@ -616,7 +809,7 @@ public final class JavaTypeDescriptor {
             if (Modifier.isStatic(field.getModifiers()) == staticOnly) {
                 NovaPropertySignature signature = field.getAnnotation(NovaPropertySignature.class);
                 if (signature != null) {
-                    return novaTypeFromDescriptor(signature.type(), signature.nullable());
+                    return novaTypeFromPropertySignature(signature);
                 }
                 return toNovaType(field.getGenericType(), typeBindings);
             }
@@ -704,7 +897,7 @@ public final class JavaTypeDescriptor {
                 NovaPropertySignature signature = field.getAnnotation(NovaPropertySignature.class);
                 NovaType fieldType;
                 if (signature != null) {
-                    fieldType = novaTypeFromDescriptor(signature.type(), signature.nullable());
+                    fieldType = novaTypeFromPropertySignature(signature);
                 } else {
                     fieldType = toNovaType(field.getGenericType(), typeBindings);
                 }

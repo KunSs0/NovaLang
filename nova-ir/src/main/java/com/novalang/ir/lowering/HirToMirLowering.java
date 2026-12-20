@@ -197,6 +197,8 @@ public class HirToMirLowering {
     private final Set<String> scriptExportedVars = new HashSet<>();
     // 顶层变量 → $Module 静态字段（名称 → 是否 val）
     private final Map<String, Boolean> topLevelFieldNames = new LinkedHashMap<>();
+    // 顶层变量声明类型（名称 → HIR 类型，供跨编译组保留泛型签名）
+    private final Map<String, HirType> topLevelFieldTypes = new LinkedHashMap<>();
     // 解释器模式：生成解释器友好的 MIR（不做方法别名转换、不生成 NovaDynamic 等 JVM 辅助类调用）
     /** @deprecated interpreterMode 已统一消除，所有 MIR 生成路径不再区分解释器/编译器 */
     @Deprecated
@@ -762,6 +764,9 @@ public class HirToMirLowering {
                             if (stmt instanceof HirDeclStmt && ((HirDeclStmt) stmt).getDeclaration() instanceof HirField) {
                                 HirField hf = (HirField) ((HirDeclStmt) stmt).getDeclaration();
                                 topLevelFieldNames.put(hf.getName(), hf.isVal());
+                                if (hf.getType() != null) {
+                                    topLevelFieldTypes.put(hf.getName(), hf.getType());
+                                }
                                 // javaClass() 常量传播预扫描
                                 if (hf.isVal() && hf.hasInitializer()) {
                                     String jcName = extractJavaClassName(hf.getInitializer());
@@ -1001,7 +1006,10 @@ public class HirToMirLowering {
                 mods.add(Modifier.STATIC);
                 mods.add(Modifier.PUBLIC);
                 if (Boolean.TRUE.equals(e.getValue())) mods.add(Modifier.FINAL);
-                tlFields.add(new MirField(e.getKey(), MirType.ofObject("java/lang/Object"), mods));
+                HirType declaredHirType = topLevelFieldTypes.get(e.getKey());
+                MirType fieldType = declaredHirType != null
+                        ? hirTypeToMir(declaredHirType) : MirType.ofDynamic(false);
+                tlFields.add(new MirField(e.getKey(), fieldType, mods));
             }
             module.setTopLevelFields(tlFields);
         }
@@ -2712,6 +2720,9 @@ public class HirToMirLowering {
                 if (scriptMode && blockScopeDepth == 0
                         && "main".equals(builder.getFunction().getName())) {
                     topLevelFieldNames.put(field.getName(), field.isVal());
+                    if (field.getType() != null) {
+                        topLevelFieldTypes.put(field.getName(), field.getType());
+                    }
                     builder.emitPutStatic(moduleClassName, field.getName(),
                             "Ljava/lang/Object;", local, field.getLocation());
                     // 同步到 NovaScriptContext（REPL 跨 eval 共享 + JSR-223 兼容）
@@ -7404,7 +7415,7 @@ public class HirToMirLowering {
     }
 
     private MirType hirTypeToMir(HirType type) {
-        if (type == null) return MirType.ofObject("java/lang/Object");
+        if (type == null) return MirType.ofDynamic(false);
         if (type instanceof PrimitiveType) {
             // 可空原始类型（Int?, Long? 等）→ Object，因为 JVM 原始类型不能为 null
             if (type.isNullable()) {
@@ -7422,18 +7433,33 @@ public class HirToMirLowering {
             }
         }
         if (type instanceof ClassType) {
-            String name = ((ClassType) type).getName().replace('.', '/');
+            ClassType classType = (ClassType) type;
+            String name = classType.getName().replace('.', '/');
             if ("dynamic".equals(name) || "Dynamic".equals(name)) {
-                return MirType.ofObject("java/lang/Object", type.isNullable());
+                return MirType.ofDynamic(type.isNullable());
             }
             // typealias 展开
             HirType aliasTarget = name.contains("/") ? null : typeAliasMap.get(name);
-            if (aliasTarget != null) return hirTypeToMir(aliasTarget);
+            if (aliasTarget != null) {
+                return hirTypeToMir(type.isNullable() ? aliasTarget.withNullable(true) : aliasTarget);
+            }
+            List<MirType> mirTypeArgs = Collections.emptyList();
+            List<HirType> hirTypeArgs = classType.getTypeArgs();
+            if (hirTypeArgs != null && !hirTypeArgs.isEmpty()) {
+                mirTypeArgs = new ArrayList<MirType>(hirTypeArgs.size());
+                for (HirType arg : hirTypeArgs) {
+                    if (arg == null) {
+                        mirTypeArgs.add(MirType.ofWildcard());
+                    } else {
+                        mirTypeArgs.add(hirTypeToMir(arg));
+                    }
+                }
+            }
             // nova.Xxx 限定名 → 内置类型
             if (name.startsWith("nova/") && !name.substring(5).contains("/")) {
                 String simpleName = name.substring(5);
                 String boxed = NovaTypeNames.toBoxedInternalName(simpleName);
-                if (boxed != null) return MirType.ofObject(boxed, type.isNullable());
+                if (boxed != null) return MirType.ofObject(boxed, type.isNullable(), mirTypeArgs);
             }
             if (!name.contains("/")) {
                 String localName = localClassInternalName(name);
@@ -7443,7 +7469,7 @@ public class HirToMirLowering {
                     // 外部 Nova 类型在当前模块中尚未输出字节码，不能当成 Java 类探测。
                 } else {
                     String boxed = NovaTypeNames.toBoxedInternalName(name);
-                    if (boxed != null) return MirType.ofObject(boxed, type.isNullable());
+                    if (boxed != null) return MirType.ofObject(boxed, type.isNullable(), mirTypeArgs);
                     Class<?> javaClass = resolveJavaClass(name);
                     if (javaClass != null) name = javaClass.getName().replace('.', '/');
                 }
@@ -7453,9 +7479,9 @@ public class HirToMirLowering {
                     name = javaClass.getName().replace('.', '/');
                 }
             }
-            return MirType.ofObject(name, type.isNullable());
+            return MirType.ofObject(name, type.isNullable(), mirTypeArgs);
         }
-        return MirType.ofObject("java/lang/Object");
+        return MirType.ofDynamic(type.isNullable());
     }
 
     private String typeToInternalName(HirType type) {
