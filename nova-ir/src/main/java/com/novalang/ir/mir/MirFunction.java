@@ -24,6 +24,8 @@ public class MirFunction {
     private final List<MirLocal> locals;
     /** 次级构造器委托参数的局部变量索引，null 表示主构造器/普通方法 */
     private int[] delegationArgLocals;
+    /** 委托构造器所属类名称（用于 MirInterpreter 在子类初始化期间定位目标构造器，避免误用运行时子类） */
+    private String delegationClassName;
     /** 超类构造器参数的局部变量索引，null 表示无参 super() */
     private int[] superInitArgLocals;
     /** 超类名称（用于 MirInterpreter 正确查找超类构造器，避免依赖运行时对象的 getClass） */
@@ -95,6 +97,9 @@ public class MirFunction {
     public int[] getDelegationArgLocals() { return delegationArgLocals; }
     public void setDelegationArgLocals(int[] locals) { this.delegationArgLocals = locals; }
     public boolean hasDelegation() { return delegationArgLocals != null; }
+
+    public String getDelegationClassName() { return delegationClassName; }
+    public void setDelegationClassName(String name) { this.delegationClassName = name; }
 
     public int[] getSuperInitArgLocals() { return superInitArgLocals; }
     public void setSuperInitArgLocals(int[] locals) { this.superInitArgLocals = locals; }

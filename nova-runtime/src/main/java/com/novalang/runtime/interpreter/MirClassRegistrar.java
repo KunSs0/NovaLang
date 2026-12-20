@@ -203,7 +203,13 @@ final class MirClassRegistrar {
                 ctorMethods.add(method);
             }
         }
-        ctorMethods.sort((a, b) -> Integer.compare(totalInstCount(b), totalInstCount(a)));
+        ctorMethods.sort((a, b) -> {
+            int bridgeCmp = Boolean.compare(a.isDefaultArgumentBridge(), b.isDefaultArgumentBridge());
+            if (bridgeCmp != 0) {
+                return bridgeCmp;
+            }
+            return Integer.compare(totalInstCount(b), totalInstCount(a));
+        });
         for (MirFunction method : ctorMethods) {
             MirCallable ctorCallable = new MirCallable(mirInterp, method, null);
             novaClass.addHirConstructor(ctorCallable);

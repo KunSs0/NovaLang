@@ -522,6 +522,21 @@ public class MirCodeGenerator {
                     if (l >= paramCount) synthLocals.add(l);
                 }
                 if (!synthLocals.isEmpty() && !func.getBlocks().isEmpty()) {
+                    BasicBlock delegEntry = func.getBlocks().get(0);
+                    // 收集传递依赖：委托默认参数表达式依赖的常量、运算等均需在 this.<init> 前发射
+                    boolean delegChanged = true;
+                    while (delegChanged) {
+                        delegChanged = false;
+                        for (MirInst inst : delegEntry.getInstructions()) {
+                            if (synthLocals.contains(inst.getDest()) && inst.getOperands() != null) {
+                                for (int op : inst.getOperands()) {
+                                    if (op >= paramCount && synthLocals.add(op)) {
+                                        delegChanged = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     BasicBlock firstBlock = func.getBlocks().get(0);
                     for (MirInst inst : firstBlock.getInstructions()) {
                         if (synthLocals.contains(inst.getDest())) {

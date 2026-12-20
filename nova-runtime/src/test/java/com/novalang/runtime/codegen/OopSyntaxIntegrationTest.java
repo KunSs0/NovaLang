@@ -674,4 +674,69 @@ class OopSyntaxIntegrationTest {
                  pre + wrap("return Acc(7).tripled"), 21);
         }
     }
+
+    @Nested
+    @DisplayName("子类省略父类默认构造参数 (NL-02)")
+    class SuperDefaultConstructorTests {
+
+        @Test void testSubclassOmitsAllSuperDefaultArgs() throws Exception {
+            String pre =
+                "open class ZeView(val baseX: Double = 0.0)\n" +
+                "class ZeLabel : ZeView()\n";
+            dual(pre + "val label = ZeLabel(); label.baseX",
+                 pre + wrap("val label = ZeLabel(); return label.baseX"), 0.0);
+        }
+
+        @Test void testSubclassWithPrimaryCtorOmitsAllOrPartialSuperDefaults() throws Exception {
+            String pre =
+                "open class Base(val x: Double = 1.5, val y: Double = x + 2.0, val visible: Boolean = true, val tag: String = \"ok\")\n" +
+                "class ChildAll(val name: String) : Base()\n" +
+                "class ChildPartial(val name: String) : Base(10.0)\n" +
+                "class ChildBool(val name: String) : Base(3.0, 4.0, false)\n";
+            dual(pre + "val a = ChildAll(\"a\"); val b = ChildPartial(\"b\"); val c = ChildBool(\"c\"); " +
+                 "\"${a.x},${a.y},${a.visible},${a.tag},${a.name}|${b.x},${b.y},${b.visible},${b.tag}|${c.x},${c.y},${c.visible},${c.tag}\"",
+                 pre + wrap("val a = ChildAll(\"a\"); val b = ChildPartial(\"b\"); val c = ChildBool(\"c\"); " +
+                 "return \"${a.x},${a.y},${a.visible},${a.tag},${a.name}|${b.x},${b.y},${b.visible},${b.tag}|${c.x},${c.y},${c.visible},${c.tag}\""),
+                 "1.5,3.5,true,ok,a|10.0,12.0,true,ok|3.0,4.0,false,ok");
+        }
+
+        @Test void testThreeLevelInheritancePropagatesDefaultSuperArgs() throws Exception {
+            String pre =
+                "open class GrandBase(val g: Double)\n" +
+                "open class MidBase(val a: Double = 2.5) : GrandBase(a)\n" +
+                "class Leaf : MidBase()\n";
+            dual(pre + "Leaf().g",
+                 pre + wrap("return Leaf().g"), 2.5);
+        }
+
+        @Test void testExplicitSecondaryConstructorNotOverriddenByDefaultBridge() throws Exception {
+            String pre =
+                "open class Base(val a: Int, val b: Int = 20) {\n" +
+                "    constructor() : this(1, 2)\n" +
+                "}\n" +
+                "class SubZero : Base()\n" +
+                "class SubOne : Base(5)\n";
+            dual(pre + "val z = SubZero(); val o = SubOne(); \"${z.a},${z.b}|${o.a},${o.b}\"",
+                 pre + wrap("val z = SubZero(); val o = SubOne(); return \"${z.a},${z.b}|${o.a},${o.b}\""),
+                 "1,2|5,20");
+        }
+
+        @Test void testControlFlowDefaultArgInSuperConstructor() throws Exception {
+            String pre =
+                "open class BranchBase(val flag: Boolean = true, val tag: String = if (flag) \"yes\" else \"no\")\n" +
+                "class BranchDefault : BranchBase()\n" +
+                "class BranchFalse : BranchBase(false)\n";
+            dual(pre + "val a = BranchDefault(); val b = BranchFalse(); \"${a.tag}|${b.tag}\"",
+                 pre + wrap("val a = BranchDefault(); val b = BranchFalse(); return \"${a.tag}|${b.tag}\""),
+                 "yes|no");
+        }
+
+        @Test void testCrossReplSubclassOmitsSuperDefaultArgs() {
+            Interpreter interpreter = new Interpreter();
+            interpreter.evalRepl("open class ReplZeView(val baseX: Double = 3.25)");
+            interpreter.evalRepl("class ReplZeLabel : ReplZeView()");
+            NovaValue result = interpreter.evalRepl("ReplZeLabel().baseX");
+            assertEquals(3.25, result.asDouble(), 1.0e-9);
+        }
+    }
 }

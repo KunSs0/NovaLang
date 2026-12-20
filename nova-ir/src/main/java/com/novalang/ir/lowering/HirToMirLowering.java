@@ -1138,7 +1138,9 @@ public class HirToMirLowering {
         }
         // 两遍构造器处理：第一遍正常 lower，第二遍尝试内联次级构造器委托链
         Map<HirFunction, MirFunction> ctorMap = new LinkedHashMap<>();
+        Set<Integer> existingCtorArities = new HashSet<>();
         for (HirFunction c : hirClass.getConstructors()) {
+            existingCtorArities.add(c.getParams().size());
             ctorMap.put(c, lowerConstructor(c, className, hirClass.getFields(),
                     hirClass.getSuperConstructorArgs(), hirClass.getInstanceInitializers()));
         }
@@ -1150,13 +1152,18 @@ public class HirToMirLowering {
             }
             methods.add(entry.getValue());
         }
+        // 为带默认参数的构造器生成默认参数桥接构造器，支持子类省略父类默认参数及跨模块调用
+        for (HirFunction c : hirClass.getConstructors()) {
+            addDefaultConstructorBridges(hirClass, c, className, existingCtorArities, methods);
+        }
 
-        // 无显式构造器时，生成合成构造器以初始化字段默认值
+        // 无显式构造器时，生成合成构造器以初始化字段默认值或绑定超类构造调用
         if (hirClass.getConstructors().isEmpty() && hirClass.getClassKind() != ClassKind.INTERFACE) {
             MirFunction syntheticCtor = generateFieldInitConstructor(hirClass, className);
-            // 如果类有超类构造器参数，确保有一个包含 superInitArgLocals 的构造器
             List<Expression> superCtorExprs = hirClass.getSuperConstructorArgs();
-            if (superCtorExprs != null && !superCtorExprs.isEmpty()) {
+            String superName = classSuperClass.get(className);
+            boolean hasSuperArgs = superCtorExprs != null && !superCtorExprs.isEmpty();
+            if (hasSuperArgs || superName != null) {
                 if (syntheticCtor == null) {
                     syntheticCtor = new MirFunction("<init>", MirType.ofVoid(),
                             Collections.emptyList(), EnumSet.of(Modifier.PUBLIC));
@@ -1164,33 +1171,7 @@ public class HirToMirLowering {
                     b.newLocal("this", MirType.ofObject(className));
                     b.emitReturnVoid(hirClass.getLocation());
                 }
-                // 将超类构造器参数作为 CONST 指令插入入口块
-                SourceLocation loc = hirClass.getLocation();
-                BasicBlock entry = syntheticCtor.getBlocks().get(0);
-                List<MirInst> prependInsts = new ArrayList<>();
-                int[] superArgLocals = new int[superCtorExprs.size()];
-                for (int i = 0; i < superCtorExprs.size(); i++) {
-                    Expression arg = superCtorExprs.get(i);
-                    int dest = syntheticCtor.newLocal("$sarg" + i, MirType.ofObject("java/lang/Object"));
-                    superArgLocals[i] = dest;
-                    if (arg instanceof Literal) {
-                        Literal lit = (Literal) arg;
-                        switch (lit.getKind()) {
-                            case INT: prependInsts.add(new MirInst(MirOp.CONST_INT, dest, null, lit.getValue(), loc)); break;
-                            case STRING: prependInsts.add(new MirInst(MirOp.CONST_STRING, dest, null, lit.getValue(), loc)); break;
-                            case BOOLEAN: prependInsts.add(new MirInst(MirOp.CONST_BOOL, dest, null, lit.getValue(), loc)); break;
-                            default: prependInsts.add(new MirInst(MirOp.CONST_NULL, dest, null, null, loc)); break;
-                        }
-                    } else {
-                        prependInsts.add(new MirInst(MirOp.CONST_NULL, dest, null, null, loc));
-                    }
-                }
-                entry.getInstructions().addAll(0, prependInsts);
-                syntheticCtor.setSuperInitArgLocals(superArgLocals);
-                String superName = classSuperClass.get(className);
-                if (superName != null) {
-                    syntheticCtor.setSuperClassName(superName);
-                }
+                attachSuperConstructorCall(syntheticCtor, className, superCtorExprs, hirClass.getLocation());
             }
             if (syntheticCtor != null) {
                 methods.add(syntheticCtor);
@@ -1770,6 +1751,150 @@ public class HirToMirLowering {
         }
     }
 
+    /**
+     * 为带末尾默认参数的构造器生成默认参数桥接构造器，委托给完整构造器。
+     *
+     * <p>每个省略了末尾默认参数的构造器都会生成一个对应的 {@code <init>} 桥接方法，
+     * 使得子类省略父类默认参数（包括跨文件 / 跨 REPL 继承与匿名子类）以及外部反射调用
+     * 均可直接命中对应的 JVM 构造器，且保留显式次级构造器重载不被覆盖。
+     */
+    private void addDefaultConstructorBridges(HirClass hirClass, HirFunction source, String owner,
+                                              Set<Integer> existingArities, List<MirFunction> methods) {
+        if (source.hasDelegation() || hirClass.getClassKind() == ClassKind.INTERFACE
+                || hirClass.getClassKind() == ClassKind.ENUM) {
+            return;
+        }
+        List<HirParam> parameters = source.getParams();
+        if (parameters.isEmpty()) {
+            return;
+        }
+        int firstDefaultIndex = parameters.size();
+        for (int i = parameters.size() - 1; i >= 0; i--) {
+            HirParam p = parameters.get(i);
+            if (p.hasDefaultValue() && !p.isVararg()) {
+                firstDefaultIndex = i;
+            } else {
+                break;
+            }
+        }
+        if (firstDefaultIndex >= parameters.size()) {
+            return;
+        }
+        SourceLocation loc = source.getLocation();
+        for (int retained = parameters.size() - 1; retained >= firstDefaultIndex; retained--) {
+            if (existingArities.contains(retained)) {
+                continue;
+            }
+            existingArities.add(retained);
+            List<MirParam> retainedParams = new ArrayList<>(retained);
+            for (int i = 0; i < retained; i++) {
+                HirParam parameter = parameters.get(i);
+                retainedParams.add(new MirParam(parameter.getName(), hirTypeToMir(parameter.getType())));
+            }
+            MirFunction bridge = new MirFunction("<init>", MirType.ofVoid(),
+                    retainedParams, source.getModifiers());
+            bridge.setDefaultArgumentBridge(true);
+            MirBuilder builder = new MirBuilder(bridge);
+            BasicBlock entryBlock = builder.getCurrentBlock();
+            builder.newLocal("this", MirType.ofObject(owner));
+            int[] delegLocals = new int[parameters.size()];
+            for (int i = 0; i < retained; i++) {
+                HirParam parameter = parameters.get(i);
+                delegLocals[i] = builder.newLocal(parameter.getName(), hirTypeToMir(parameter.getType()));
+            }
+            for (int i = retained; i < parameters.size(); i++) {
+                HirParam parameter = parameters.get(i);
+                int argLocal = builder.newLocal(parameter.getName(), hirTypeToMir(parameter.getType()));
+                delegLocals[i] = argLocal;
+                int blocksBefore = bridge.getBlocks().size();
+                int instsBefore = entryBlock.getInstructions().size();
+                int value = lowerExpr(parameter.getDefaultValue(), builder);
+                if (bridge.getBlocks().size() > blocksBefore) {
+                    // 多基本块默认表达式（如 if/when）不可直接内联到 this.<init> 前；
+                    // 回退传递 null，由完整构造器体内的 null 检查分支求值。
+                    while (bridge.getBlocks().size() > blocksBefore) {
+                        bridge.getBlocks().remove(bridge.getBlocks().size() - 1);
+                    }
+                    List<MirInst> entryInsts = entryBlock.getInstructions();
+                    while (entryInsts.size() > instsBefore) {
+                        entryInsts.remove(entryInsts.size() - 1);
+                    }
+                    builder.switchToBlock(entryBlock);
+                    int nullConst = builder.emitConstNull(loc);
+                    builder.emitMoveTo(nullConst, argLocal, loc);
+                } else {
+                    builder.emitMoveTo(value, argLocal, loc);
+                }
+            }
+            builder.emitReturnVoid(loc);
+            bridge.setDelegationArgLocals(delegLocals);
+            bridge.setDelegationClassName(owner);
+            methods.add(bridge);
+        }
+    }
+
+    /**
+     * 将超类构造器调用实参降级并挂载到目标构造器元数据中。
+     *
+     * <p>统一覆盖有显式构造器与无显式构造器两种路径：支持全部字面量类型及任意单块表达式，
+     * 并在存在 Nova 父类但未显式传入实参时写入空实参数组以触发父类的无参或默认桥接构造器。
+     */
+    private void attachSuperConstructorCall(MirFunction ctor, String ownerClass,
+                                            List<Expression> superConstructorArgs,
+                                            SourceLocation loc) {
+        String superName = classSuperClass.get(ownerClass);
+        boolean hasArgs = superConstructorArgs != null && !superConstructorArgs.isEmpty();
+        if (!hasArgs && superName == null) {
+            return;
+        }
+        if (!hasArgs) {
+            ctor.setSuperInitArgLocals(new int[0]);
+            ctor.setSuperClassName(superName);
+            return;
+        }
+        int[] superArgLocals = new int[superConstructorArgs.size()];
+        BasicBlock entry = ctor.getBlocks().isEmpty() ? null : ctor.getBlocks().get(0);
+        List<MirInst> prependInsts = new ArrayList<>();
+        int maxParamLocalIndex = ctor.getParams().size();
+        for (int i = 0; i < superConstructorArgs.size(); i++) {
+            Expression arg = superConstructorArgs.get(i);
+            if (arg instanceof Identifier) {
+                String varName = ((Identifier) arg).getName();
+                int found = -1;
+                for (MirLocal local : ctor.getLocals()) {
+                    if (local.getIndex() >= 1 && local.getIndex() <= maxParamLocalIndex
+                            && local.getName().equals(varName)) {
+                        found = local.getIndex();
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    superArgLocals[i] = found;
+                    continue;
+                }
+            }
+            if (entry != null) {
+                BasicBlock tmpBlock = ctor.newBlock();
+                MirBuilder argBuilder = new MirBuilder(ctor, tmpBlock);
+                int result = lowerExpr(arg, argBuilder);
+                superArgLocals[i] = result;
+                prependInsts.addAll(tmpBlock.getInstructions());
+                ctor.getBlocks().remove(tmpBlock);
+            } else {
+                int dest = ctor.newLocal("$sarg" + i, MirType.ofObject("java/lang/Object"));
+                superArgLocals[i] = dest;
+                prependInsts.add(new MirInst(MirOp.CONST_NULL, dest, null, null, loc));
+            }
+        }
+        if (!prependInsts.isEmpty() && entry != null) {
+            entry.getInstructions().addAll(0, prependInsts);
+        }
+        ctor.setSuperInitArgLocals(superArgLocals);
+        if (superName != null) {
+            ctor.setSuperClassName(superName);
+        }
+    }
+
     /** 生成枚举 name() 方法：返回 this.$name */
     /**
      * 扩展属性 getter：静态函数，$this 为接收者，返回初始化表达式的值。
@@ -2100,57 +2225,9 @@ public class HirToMirLowering {
                                           List<AstNode> instanceInitializers) {
         MirFunction func = lowerFunction(hirFunc, ownerClass);
 
-        // 超类构造器参数: super(arg1, arg2, ...)
-        if (superConstructorArgs != null && !superConstructorArgs.isEmpty()
-                && !hirFunc.hasDelegation()) {
-            SourceLocation loc = hirFunc.getLocation();
-            int[] superArgLocals = new int[superConstructorArgs.size()];
-            BasicBlock entry = func.getBlocks().isEmpty() ? null : func.getBlocks().get(0);
-            List<MirInst> prependInsts = new ArrayList<>();
-            for (int i = 0; i < superConstructorArgs.size(); i++) {
-                Expression arg = superConstructorArgs.get(i);
-                if (arg instanceof Identifier) {
-                    String varName = ((Identifier) arg).getName();
-                    int found = -1;
-                    for (MirLocal local : func.getLocals()) {
-                        if (local.getName().equals(varName)) { found = local.getIndex(); break; }
-                    }
-                    superArgLocals[i] = found >= 0 ? found : 0;
-                } else if (arg instanceof Literal) {
-                    Literal lit = (Literal) arg;
-                    int dest = func.newLocal("$sarg" + i, MirType.ofObject("java/lang/Object"));
-                    superArgLocals[i] = dest;
-                    switch (lit.getKind()) {
-                        case INT: prependInsts.add(new MirInst(MirOp.CONST_INT, dest, null, lit.getValue(), loc)); break;
-                        case STRING: prependInsts.add(new MirInst(MirOp.CONST_STRING, dest, null, lit.getValue(), loc)); break;
-                        default: prependInsts.add(new MirInst(MirOp.CONST_NULL, dest, null, null, loc)); break;
-                    }
-                } else {
-                    // 复杂表达式（如 extra * 2）：用临时 block 求值，再前置到 entry
-                    if (entry != null) {
-                        BasicBlock tmpBlock = func.newBlock();
-                        MirBuilder argBuilder = new MirBuilder(func, tmpBlock);
-                        int result = lowerExpr(arg, argBuilder);
-                        superArgLocals[i] = result;
-                        // 将临时 block 的指令前置到 entry（在其他 prepend 之后）
-                        prependInsts.addAll(tmpBlock.getInstructions());
-                        func.getBlocks().remove(tmpBlock);
-                    } else {
-                        int dest = func.newLocal("$sarg" + i, MirType.ofObject("java/lang/Object"));
-                        superArgLocals[i] = dest;
-                        prependInsts.add(new MirInst(MirOp.CONST_NULL, dest, null, null, loc));
-                    }
-                }
-            }
-            if (!prependInsts.isEmpty() && entry != null) {
-                entry.getInstructions().addAll(0, prependInsts);
-            }
-            func.setSuperInitArgLocals(superArgLocals);
-            // 记录超类名称，供 MirInterpreter 查找正确的超类构造器
-            String superName = classSuperClass.get(ownerClass);
-            if (superName != null) {
-                func.setSuperClassName(superName);
-            }
+        // 超类构造器调用: super(arg1, arg2, ...) 或无参 super()
+        if (!hirFunc.hasDelegation()) {
+            attachSuperConstructorCall(func, ownerClass, superConstructorArgs, hirFunc.getLocation());
         }
 
         // 次级构造器: 委托到 this(...)，不插入 SET_FIELD（由被委托的构造器负责）
@@ -2170,6 +2247,7 @@ public class HirToMirLowering {
                 delegationLocals[i] = lowerExpr(delegationExprs.get(i), delegBuilder);
             }
             func.setDelegationArgLocals(delegationLocals);
+            func.setDelegationClassName(ownerClass);
 
             // 添加终止器: GOTO 到 body block（确保 DeadBlockElimination 不会删除后续块）
             if (originalEntry != null) {

@@ -1249,7 +1249,10 @@ final class MirInterpreter {
             }
             // 调用目标构造器（主构造器或其他次级构造器）
             if (thisObj instanceof NovaObject) {
-                NovaClass cls = ((NovaObject) thisObj).getNovaClass();
+                NovaClass cls = resolveNovaClass(func.getDelegationClassName());
+                if (cls == null) {
+                    cls = ((NovaObject) thisObj).getNovaClass();
+                }
                 NovaCallable ctor = cls.getConstructorByArity(delegArgs.length);
                 // 跳过自身（避免递归）
                 if (ctor instanceof MirCallable && ((MirCallable) ctor).getFunction() == func) {
@@ -1314,14 +1317,7 @@ final class MirInterpreter {
             if (thisObj instanceof NovaObject) {
                 // 使用 MirFunction 上记录的超类名（而非 thisObj.getNovaClass()），
                 // 避免继承链中 B→A 查找时误用具体类 C 的超类导致无限递归
-                NovaClass superclass = null;
-                String superName = func.getSuperClassName();
-                if (superName != null) {
-                    NovaValue superVal = interp.getEnvironment().tryGet(superName);
-                    if (superVal instanceof NovaClass) {
-                        superclass = (NovaClass) superVal;
-                    }
-                }
+                NovaClass superclass = resolveNovaClass(func.getSuperClassName());
                 if (superclass == null) {
                     // 回退：从运行时对象获取（仅在无 superClassName 元数据时）
                     superclass = ((NovaObject) thisObj).getNovaClass().getSuperclass();
@@ -1345,6 +1341,33 @@ final class MirInterpreter {
         } finally {
             releaseFrame(frame);
         }
+    }
+
+    private NovaClass resolveNovaClass(String className) {
+        if (className == null || className.isEmpty()) {
+            return null;
+        }
+        MirClassInfo info = mirClasses.get(className);
+        if (info != null && info.novaClass != null) {
+            return info.novaClass;
+        }
+        NovaValue envVal = interp.getEnvironment().tryGet(className);
+        if (envVal instanceof NovaClass) {
+            return (NovaClass) envVal;
+        }
+        int slashIdx = className.lastIndexOf('/');
+        if (slashIdx >= 0 && slashIdx + 1 < className.length()) {
+            String simpleName = className.substring(slashIdx + 1);
+            MirClassInfo simpleInfo = mirClasses.get(simpleName);
+            if (simpleInfo != null && simpleInfo.novaClass != null) {
+                return simpleInfo.novaClass;
+            }
+            NovaValue simpleVal = interp.getEnvironment().tryGet(simpleName);
+            if (simpleVal instanceof NovaClass) {
+                return (NovaClass) simpleVal;
+            }
+        }
+        return null;
     }
 
     private boolean isTailIntLoopCandidate(MirFunction func) {
