@@ -610,6 +610,21 @@ class ErrorHandlingIntegrationTest {
             assertTrue(ex.getSuggestion().contains("Comparable") || ex.getSuggestion().contains("compareTo"),
                     "应提示实现 Comparable，实际: " + ex.getSuggestion());
         }
+
+        @Test
+        @DisplayName("不兼容类型一元取负与 null 取负")
+        void testNegateTypeMismatch() {
+            NovaException exStr = assertThrows(NovaException.class, () ->
+                    NovaOps.negate("hello"));
+            assertEquals(NovaException.ErrorKind.TYPE_MISMATCH, exStr.getKind());
+            assertNotNull(exStr.getSuggestion());
+            assertTrue(exStr.getSuggestion().contains("unaryMinus"),
+                    "应提示实现 unaryMinus，实际: " + exStr.getSuggestion());
+
+            NovaException exNull = assertThrows(NovaException.class, () ->
+                    NovaOps.negate(null));
+            assertEquals(NovaException.ErrorKind.TYPE_MISMATCH, exNull.getKind());
+        }
     }
 
     // ============ NovaCollections 错误路径 ============

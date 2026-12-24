@@ -136,6 +136,76 @@ class CodegenCoverageTest {
         }
 
         @Test
+        @DisplayName("一元取负 -sin(x) / -cos(x)（stdlib Object 返回值不截断为 int）")
+        void testUnaryNegStdlibTrig() throws Exception {
+            Object sinResult = run("-sin(30.0 * PI / 180.0)");
+            assertInstanceOf(Double.class, sinResult);
+            assertEquals(-0.5, asDouble(sinResult), 1e-9);
+
+            Object cosResult = run("-cos(60.0 * PI / 180.0)");
+            assertInstanceOf(Double.class, cosResult);
+            assertEquals(-0.5, asDouble(cosResult), 1e-9);
+
+            Object vecResult = run(
+                    "val yaw = 30.0 * PI / 180.0\n" +
+                    "val pitch = 30.0 * PI / 180.0\n" +
+                    "val cosPitch = cos(pitch)\n" +
+                    "[-sin(yaw) * cosPitch, -sin(pitch), cos(yaw) * cosPitch]");
+            @SuppressWarnings("unchecked")
+            List<Object> vec = (List<Object>) vecResult;
+            double expectedCosPitch = Math.cos(Math.toRadians(30.0));
+            assertEquals(-0.5 * expectedCosPitch, asDouble(vec.get(0)), 1e-9);
+            assertEquals(-0.5, asDouble(vec.get(1)), 1e-9);
+            assertEquals(Math.cos(Math.toRadians(30.0)) * expectedCosPitch, asDouble(vec.get(2)), 1e-9);
+        }
+
+        @Test
+        @DisplayName("一元取负 OBJECT/Any 保持 Double/Float/Long/Int 运行时类型")
+        void testUnaryNegDynamicAnyTypes() throws Exception {
+            CompiledNova compiled = new Nova().compileToBytecode(
+                    "fun neg(x) = -x\n", "neg_test.nova");
+            compiled.run();
+
+            Object negDouble = compiled.call("neg", 0.5);
+            assertInstanceOf(Double.class, negDouble);
+            assertEquals(-0.5, ((Double) negDouble).doubleValue(), 1e-9);
+
+            Object negFloat = compiled.call("neg", 0.25f);
+            assertInstanceOf(Float.class, negFloat);
+            assertEquals(-0.25f, ((Float) negFloat).floatValue(), 1e-6f);
+
+            Object negLong = compiled.call("neg", 3000000000L);
+            assertInstanceOf(Long.class, negLong);
+            assertEquals(-3000000000L, ((Long) negLong).longValue());
+
+            Object negInt = compiled.call("neg", 7);
+            assertInstanceOf(Integer.class, negInt);
+            assertEquals(-7, ((Integer) negInt).intValue());
+        }
+
+        @Test
+        @DisplayName("一元取负 OBJECT/Any 动态分派 unaryMinus() 运算符重载")
+        void testUnaryNegDynamicOperatorOverload() throws Exception {
+            Object result = run(
+                    "class Vec(val x: Int, val y: Int) {\n" +
+                    "    fun unaryMinus() = Vec(-x, -y)\n" +
+                    "}\n" +
+                    "fun negAny(v) = -v\n" +
+                    "val r = negAny(Vec(3, -4))\n" +
+                    "r.x * 10 + r.y");
+            assertEquals(-26, asInt(result));
+        }
+
+        @Test
+        @DisplayName("NovaOps.negate 直接处理 NovaNumber 包装类型")
+        void testNovaOpsNegateNovaNumbers() {
+            assertEquals(-0.5, NovaOps.negate(NovaDouble.of(0.5)));
+            assertEquals(-0.25f, NovaOps.negate(NovaFloat.of(0.25f)));
+            assertEquals(-3000000000L, NovaOps.negate(NovaLong.of(3000000000L)));
+            assertEquals(-7, NovaOps.negate(NovaInt.of(7)));
+        }
+
+        @Test
         @DisplayName("减法运算")
         void testSub() throws Exception {
             Object result = run("val a = 10\nval b = 3\na - b");

@@ -2030,6 +2030,16 @@ public class MirCodeGenerator {
             case NEG: {
                 MirType.Kind kind = getLocalType(func, operand).getKind();
                 switch (kind) {
+                    case INT:
+                        loadInt(mv, operand);
+                        mv.visitInsn(INEG);
+                        if (intLocals.contains(dest)) {
+                            mv.visitVarInsn(ISTORE, dest);
+                        } else {
+                            boxInt(mv);
+                            mv.visitVarInsn(ASTORE, dest);
+                        }
+                        break;
                     case DOUBLE:
                         unboxDouble(mv, operand);
                         mv.visitInsn(DNEG);
@@ -2049,14 +2059,11 @@ public class MirCodeGenerator {
                         mv.visitVarInsn(ASTORE, dest);
                         break;
                     default:
-                        loadInt(mv, operand);
-                        mv.visitInsn(INEG);
-                        if (intLocals.contains(dest)) {
-                            mv.visitVarInsn(ISTORE, dest);
-                        } else {
-                            boxInt(mv);
-                            mv.visitVarInsn(ASTORE, dest);
-                        }
+                        // OBJECT / 未知静态类型：运行时按实际数值类型取负或分派 unaryMinus() 重载
+                        loadObject(mv, operand);
+                        mv.visitMethodInsn(INVOKESTATIC, "com/novalang/runtime/NovaOps",
+                                "negate", "(Ljava/lang/Object;)Ljava/lang/Object;", false);
+                        mv.visitVarInsn(ASTORE, dest);
                         break;
                 }
                 break;

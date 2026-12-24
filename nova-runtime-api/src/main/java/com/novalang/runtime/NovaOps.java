@@ -166,6 +166,57 @@ public final class NovaOps {
     // ========== 一元运算 ==========
 
     /**
+     * 一元取负：原生数值按实际运行时类型取负，非原生数值先尝试 unaryMinus() 运算符重载，再回退到数值型 NovaValue 解包。
+     */
+    public static Object negate(Object a) {
+        if (a == null) {
+            throw NovaErrors.typeMismatch("null", "Number",
+                    "一元 - 需要数值类型，或实现 unaryMinus() 运算符重载");
+        }
+        // 原生 Number → 按实际运行时类型取负，避免 Double/Float/Long 被截断为 int
+        if (a instanceof Number && !(a instanceof NovaValue)) {
+            return negateJavaNumber((Number) a);
+        }
+        // 数值型 NovaValue → 直接解包取负，避免经由动态分派触发无关回退
+        if (a instanceof NovaNumber) {
+            Object jv = ((NovaValue) a).toJavaValue();
+            if (jv instanceof Number) {
+                return negateJavaNumber((Number) jv);
+            }
+        }
+        // NovaObject / 自定义对象 / 扩展方法 → 尝试 unaryMinus 运算符重载
+        try {
+            return NovaDynamic.invokeMethod(a, "unaryMinus");
+        } catch (RuntimeException ignored) {
+        }
+        // 兜底：其他可解包为 Number 的 NovaValue
+        if (a instanceof NovaValue) {
+            Object jv = ((NovaValue) a).toJavaValue();
+            if (jv instanceof Number) {
+                return negateJavaNumber((Number) jv);
+            }
+        }
+        throw NovaErrors.typeMismatch(typeName(a), "Number",
+                "一元 - 需要数值类型，或实现 unaryMinus() 运算符重载");
+    }
+
+    private static Object negateJavaNumber(Number n) {
+        if (n instanceof Double) {
+            return -n.doubleValue();
+        }
+        if (n instanceof Float) {
+            return -n.floatValue();
+        }
+        if (n instanceof Long) {
+            return -n.longValue();
+        }
+        if (n instanceof Integer || n instanceof Short || n instanceof Byte) {
+            return -n.intValue();
+        }
+        return -n.doubleValue();
+    }
+
+    /**
      * 一元正号：先尝试运算符重载，再数值恒等。
      */
     public static Object unaryPlus(Object a) {
