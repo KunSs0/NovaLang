@@ -23,18 +23,25 @@ public final class NovaBootstrap {
 
     private NovaBootstrap() {}
 
+    private static final int MAX_PIC_DEPTH = 4;
+
     private static final MethodHandle INVOKE_FALLBACK;
+    private static final MethodHandle INVOKE_MEGAMORPHIC;
     private static final MethodHandle GET_MEMBER_FALLBACK;
     private static final MethodHandle SET_MEMBER_FALLBACK;
     private static final MethodHandle STATIC_INVOKE_FALLBACK;
     private static final MethodHandle CLASS_CHECK;
+    private static final MethodHandle ARGS_CLASS_CHECK;
 
     static {
         try {
             MethodHandles.Lookup lookup = MethodHandles.lookup();
             INVOKE_FALLBACK = lookup.findStatic(NovaBootstrap.class, "invokeFallback",
                     MethodType.methodType(Object.class,
-                            MutableCallSite.class, String.class, Object[].class));
+                            InvokeCallSite.class, String.class, Object[].class));
+            INVOKE_MEGAMORPHIC = lookup.findStatic(NovaBootstrap.class, "invokeMegamorphic",
+                    MethodType.methodType(Object.class,
+                            String.class, Object[].class));
             GET_MEMBER_FALLBACK = lookup.findStatic(NovaBootstrap.class, "getMemberFallback",
                     MethodType.methodType(Object.class,
                             MutableCallSite.class, String.class, Object.class));
@@ -46,8 +53,19 @@ public final class NovaBootstrap {
                             MutableCallSite.class, String.class, Object[].class));
             CLASS_CHECK = lookup.findStatic(NovaBootstrap.class, "classCheck",
                     MethodType.methodType(boolean.class, Class.class, Object.class));
+            ARGS_CLASS_CHECK = lookup.findStatic(NovaBootstrap.class, "argsClassCheck",
+                    MethodType.methodType(boolean.class, Class.class, Class[].class, Object[].class));
         } catch (ReflectiveOperationException e) {
             throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** 记录内联缓存链深度的 CallSite，防止多态点无限增长。 */
+    private static final class InvokeCallSite extends MutableCallSite {
+        int cacheDepth;
+
+        InvokeCallSite(MethodType type) {
+            super(type);
         }
     }
 
@@ -60,7 +78,7 @@ public final class NovaBootstrap {
     public static CallSite bootstrapInvoke(MethodHandles.Lookup lookup,
                                             String methodName,
                                             MethodType type) {
-        MutableCallSite site = new MutableCallSite(type);
+        InvokeCallSite site = new InvokeCallSite(type);
         // 初始 target: 收集所有参数 → invokeFallback(site, methodName, Object[] args)
         // args[0] = receiver, args[1..] = method args
         MethodHandle fallback = MethodHandles.insertArguments(INVOKE_FALLBACK, 0, site, methodName)
@@ -72,9 +90,9 @@ public final class NovaBootstrap {
 
     /**
      * fallback：首次调用或类型未命中时执行。
-     * 尝试解析直接 MethodHandle 并安装 guard；失败则退化到 NovaDynamic.invokeMethod。
+     * 尝试解析直接 MethodHandle 并安装 guard；多态重载点同时 guard 实参类型，超过深度上限退化到全路径。
      */
-    private static Object invokeFallback(MutableCallSite site, String methodName,
+    private static Object invokeFallback(InvokeCallSite site, String methodName,
                                           Object[] allArgs) throws Throwable {
         Object receiver = allArgs[0];
         if (receiver == null) {
@@ -92,6 +110,8 @@ public final class NovaBootstrap {
         NovaSecurityPolicy.checkMethod(receiverClass.getName(), methodName);
 
         // 尝试解析直接 MethodHandle
+        boolean isStaticDispatch = false;
+        Class<?> overloadOwner = receiverClass;
         MethodHandle resolved = NovaDynamic.resolveForCallSite(receiverClass, methodName, arity, methodArgs);
 
         // NovaJavaClass 穿透：解析底层 Java 类的静态方法并安装缓存
@@ -99,8 +119,11 @@ public final class NovaBootstrap {
         if (resolved == null && receiver instanceof NovaValue) {
             Object javaVal = ((NovaValue) receiver).toJavaValue();
             if (javaVal instanceof Class<?>) {
-                resolved = NovaDynamic.resolveStaticForCallSite((Class<?>) javaVal, methodName, arity, methodArgs);
+                Class<?> javaClass = (Class<?>) javaVal;
+                resolved = NovaDynamic.resolveStaticForCallSite(javaClass, methodName, arity, methodArgs);
                 if (resolved != null) {
+                    isStaticDispatch = true;
+                    overloadOwner = javaClass;
                     allArgs[0] = javaVal; // MethodHandle 期望 Class 对象而非 NovaJavaClass
                 }
             }
@@ -110,23 +133,44 @@ public final class NovaBootstrap {
             // SAM 适配后的参数回写到 allArgs（resolveMethod 内部可能已做 Proxy 包装）
             System.arraycopy(methodArgs, 0, allArgs, 1, methodArgs.length);
 
-            // 安装单态内联缓存: guard(classCheck) → resolved ; else → currentTarget (fallback)
+            if (site.cacheDepth >= MAX_PIC_DEPTH) {
+                MethodHandle megamorphic = MethodHandles.insertArguments(INVOKE_MEGAMORPHIC, 0, methodName)
+                        .asCollector(Object[].class, site.type().parameterCount())
+                        .asType(site.type());
+                site.setTarget(megamorphic);
+                return resolved.invokeWithArguments(allArgs);
+            }
+
+            // 安装内联缓存: guard → resolved ; else → currentTarget (fallback)
             MethodHandle adaptedResolved = resolved.asType(site.type());
 
-            // classGuard: (Object) → boolean，仅检测第一个参数（receiver）
-            MethodHandle classGuard = MethodHandles.insertArguments(CLASS_CHECK, 0, receiverClass);
-            // 扩展到完整参数列表（drop 多余参数），使其与 target/fallback 签名一致
-            if (site.type().parameterCount() > 1) {
-                Class<?>[] extraTypes = new Class<?>[site.type().parameterCount() - 1];
-                System.arraycopy(site.type().parameterArray(), 1, extraTypes, 0, extraTypes.length);
-                classGuard = MethodHandles.dropArguments(classGuard, 1, extraTypes);
+            boolean guardArgTypes = arity > 0
+                    && NovaDynamic.hasMultipleOverloads(overloadOwner, methodName, arity, isStaticDispatch);
+            MethodHandle guardTest;
+            if (guardArgTypes) {
+                Class<?>[] expectedArgClasses = new Class<?>[arity];
+                for (int i = 0; i < arity; i++) {
+                    expectedArgClasses[i] = methodArgs[i] != null ? methodArgs[i].getClass() : null;
+                }
+                guardTest = MethodHandles.insertArguments(ARGS_CLASS_CHECK, 0, receiverClass, expectedArgClasses)
+                        .asCollector(Object[].class, site.type().parameterCount())
+                        .asType(site.type().changeReturnType(boolean.class));
+            } else {
+                // 无重载方法仅检测 receiver 类型
+                guardTest = MethodHandles.insertArguments(CLASS_CHECK, 0, receiverClass);
+                if (site.type().parameterCount() > 1) {
+                    Class<?>[] extraTypes = new Class<?>[site.type().parameterCount() - 1];
+                    System.arraycopy(site.type().parameterArray(), 1, extraTypes, 0, extraTypes.length);
+                    guardTest = MethodHandles.dropArguments(guardTest, 1, extraTypes);
+                }
             }
 
             MethodHandle guard = MethodHandles.guardWithTest(
-                    classGuard,
+                    guardTest,
                     adaptedResolved,
                     site.getTarget() // fallback
             );
+            site.cacheDepth++;
             site.setTarget(guard);
 
             // 执行本次调用
@@ -134,6 +178,18 @@ public final class NovaBootstrap {
         }
 
         // 无法解析直接 handle（NovaMap / script extension 等）→ 走 NovaDynamic 全路径
+        return NovaDynamic.invokeMethod(receiver, methodName, methodArgs);
+    }
+
+    /** 超过多态内联缓存深度上限后退化到全路径动态分派。 */
+    private static Object invokeMegamorphic(String methodName, Object[] allArgs) {
+        Object receiver = allArgs[0];
+        if (receiver == null) {
+            throw NovaErrors.nullInvoke(methodName);
+        }
+        int arity = allArgs.length - 1;
+        Object[] methodArgs = new Object[arity];
+        System.arraycopy(allArgs, 1, methodArgs, 0, arity);
         return NovaDynamic.invokeMethod(receiver, methodName, methodArgs);
     }
 
@@ -286,5 +342,27 @@ public final class NovaBootstrap {
      */
     private static boolean classCheck(Class<?> expected, Object receiver) {
         return receiver != null && receiver.getClass() == expected;
+    }
+
+    /**
+     * 多态重载 guard：同时检查 receiver 与全部实参的精确运行时类型。
+     */
+    private static boolean argsClassCheck(Class<?> expectedReceiver, Class<?>[] expectedArgs, Object[] allArgs) {
+        Object receiver = allArgs[0];
+        if (receiver == null || receiver.getClass() != expectedReceiver) {
+            return false;
+        }
+        for (int i = 0; i < expectedArgs.length; i++) {
+            Object arg = allArgs[i + 1];
+            Class<?> expected = expectedArgs[i];
+            if (expected == null) {
+                if (arg != null) {
+                    return false;
+                }
+            } else if (arg == null || arg.getClass() != expected) {
+                return false;
+            }
+        }
+        return true;
     }
 }

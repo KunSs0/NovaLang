@@ -112,6 +112,102 @@ class JavaOverloadResolverTest {
         assertEquals(Function2.class, selected.getParameterTypes()[0]);
     }
 
+    @Test
+    void doubleArgumentAlwaysSelectsDoubleOverloadRegardlessOfCandidateOrder() throws Exception {
+        Method intMethod = NumericOverloadFixture.class.getMethod("multiply", int.class);
+        Method floatMethod = NumericOverloadFixture.class.getMethod("multiply", float.class);
+        Method doubleMethod = NumericOverloadFixture.class.getMethod("multiply", double.class);
+
+        List<List<Method>> orders = Arrays.asList(
+                Arrays.asList(intMethod, floatMethod, doubleMethod),
+                Arrays.asList(doubleMethod, floatMethod, intMethod),
+                Arrays.asList(floatMethod, doubleMethod, intMethod),
+                Arrays.asList(intMethod, doubleMethod, floatMethod)
+        );
+
+        for (List<Method> order : orders) {
+            Method forDouble = JavaOverloadResolver.selectBestMethod(order, false, new Class<?>[]{Double.class});
+            Method forFloat = JavaOverloadResolver.selectBestMethod(order, false, new Class<?>[]{Float.class});
+            Method forInt = JavaOverloadResolver.selectBestMethod(order, false, new Class<?>[]{Integer.class});
+            Method forLong = JavaOverloadResolver.selectBestMethod(order, false, new Class<?>[]{Long.class});
+
+            assertNotNull(forDouble);
+            assertEquals(double.class, forDouble.getParameterTypes()[0]);
+            assertNotNull(forFloat);
+            assertEquals(float.class, forFloat.getParameterTypes()[0]);
+            assertNotNull(forInt);
+            assertEquals(int.class, forInt.getParameterTypes()[0]);
+            assertNotNull(forLong);
+            assertEquals(float.class, forLong.getParameterTypes()[0]);
+        }
+    }
+
+    @Test
+    void doubleArgumentFallsBackToNarrowingOnlyWhenNoDoubleOverloadExists() throws Exception {
+        Method onlyFloat = NumericOverloadFixture.class.getMethod("onlyFloat", float.class);
+        Method selected = JavaOverloadResolver.selectBestMethod(
+                Arrays.asList(onlyFloat), false, new Class<?>[]{Double.class});
+        assertNotNull(selected);
+        assertEquals(float.class, selected.getParameterTypes()[0]);
+    }
+
+    @Test
+    void numericConstructorsAlwaysMatchExactPrimitiveOverloadRegardlessOfOrder() throws Exception {
+        Constructor<?> intCtor = NumericOverloadFixture.class.getConstructor(int.class, int.class, int.class);
+        Constructor<?> floatCtor = NumericOverloadFixture.class.getConstructor(float.class, float.class, float.class);
+        Constructor<?> doubleCtor = NumericOverloadFixture.class.getConstructor(double.class, double.class, double.class);
+
+        List<List<Constructor<?>>> orders = Arrays.asList(
+                Arrays.<Constructor<?>>asList(intCtor, floatCtor, doubleCtor),
+                Arrays.<Constructor<?>>asList(doubleCtor, floatCtor, intCtor),
+                Arrays.<Constructor<?>>asList(floatCtor, doubleCtor, intCtor)
+        );
+
+        for (List<Constructor<?>> order : orders) {
+            Constructor<?> selectedDouble = JavaOverloadResolver.selectBestConstructor(
+                    order, new Class<?>[]{Double.class, Double.class, Double.class});
+            Constructor<?> selectedFloat = JavaOverloadResolver.selectBestConstructor(
+                    order, new Class<?>[]{Float.class, Float.class, Float.class});
+            Constructor<?> selectedInt = JavaOverloadResolver.selectBestConstructor(
+                    order, new Class<?>[]{Integer.class, Integer.class, Integer.class});
+
+            assertNotNull(selectedDouble);
+            assertEquals(double.class, selectedDouble.getParameterTypes()[0]);
+            assertNotNull(selectedFloat);
+            assertEquals(float.class, selectedFloat.getParameterTypes()[0]);
+            assertNotNull(selectedInt);
+            assertEquals(int.class, selectedInt.getParameterTypes()[0]);
+        }
+    }
+
+    public static final class NumericOverloadFixture {
+
+        public NumericOverloadFixture(int x, int y, int z) {
+        }
+
+        public NumericOverloadFixture(float x, float y, float z) {
+        }
+
+        public NumericOverloadFixture(double x, double y, double z) {
+        }
+
+        public String multiply(int factor) {
+            return "int:" + factor;
+        }
+
+        public String multiply(float factor) {
+            return "float:" + factor;
+        }
+
+        public String multiply(double factor) {
+            return "double:" + factor;
+        }
+
+        public String onlyFloat(float factor) {
+            return "onlyFloat:" + factor;
+        }
+    }
+
     public static final class OverloadFixture {
 
         public static void singleArgumentCallback(Function1<String, String> callback) {

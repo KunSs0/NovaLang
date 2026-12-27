@@ -45,7 +45,7 @@ public final class JavaOverloadResolver {
         }
         if (matches.isEmpty()) return null;
         if (matches.size() == 1) return matches.get(0);
-        return selectMostSpecific(matches);
+        return selectMostSpecific(matches, argTypes);
     }
 
     public static Constructor<?> selectBestConstructor(List<Constructor<?>> candidates, Class<?>[] argTypes) {
@@ -73,7 +73,7 @@ public final class JavaOverloadResolver {
         }
         if (matches.isEmpty()) return null;
         if (matches.size() == 1) return matches.get(0);
-        return selectMostSpecificCtor(matches);
+        return selectMostSpecificCtor(matches, argTypes);
     }
 
     public static boolean isVarArgsCompatible(Class<?>[] paramTypes, Class<?>[] argTypes) {
@@ -109,10 +109,20 @@ public final class JavaOverloadResolver {
         return packed;
     }
 
-    private static Method selectMostSpecific(List<Method> methods) {
+    private static Method selectMostSpecific(List<Method> methods, Class<?>[] argTypes) {
         Method best = methods.get(0);
+        int bestCost = matchCost(best.getParameterTypes(), best.isVarArgs(), argTypes);
         for (int i = 1; i < methods.size(); i++) {
             Method candidate = methods.get(i);
+            int candidateCost = matchCost(candidate.getParameterTypes(), candidate.isVarArgs(), argTypes);
+            if (candidateCost < bestCost) {
+                best = candidate;
+                bestCost = candidateCost;
+                continue;
+            }
+            if (candidateCost > bestCost) {
+                continue;
+            }
             if (isMoreSpecific(candidate.getParameterTypes(), candidate.isVarArgs(),
                     best.getParameterTypes(), best.isVarArgs())) {
                 best = candidate;
@@ -162,15 +172,112 @@ public final class JavaOverloadResolver {
         return false;
     }
 
-    private static Constructor<?> selectMostSpecificCtor(List<Constructor<?>> ctors) {
+    private static Constructor<?> selectMostSpecificCtor(List<Constructor<?>> ctors, Class<?>[] argTypes) {
         Constructor<?> best = ctors.get(0);
+        int bestCost = matchCost(best.getParameterTypes(), best.isVarArgs(), argTypes);
         for (int i = 1; i < ctors.size(); i++) {
-            if (isMoreSpecific(ctors.get(i).getParameterTypes(), ctors.get(i).isVarArgs(),
+            Constructor<?> candidate = ctors.get(i);
+            int candidateCost = matchCost(candidate.getParameterTypes(), candidate.isVarArgs(), argTypes);
+            if (candidateCost < bestCost) {
+                best = candidate;
+                bestCost = candidateCost;
+                continue;
+            }
+            if (candidateCost > bestCost) {
+                continue;
+            }
+            if (isMoreSpecific(candidate.getParameterTypes(), candidate.isVarArgs(),
                     best.getParameterTypes(), best.isVarArgs())) {
-                best = ctors.get(i);
+                best = candidate;
             }
         }
         return best;
+    }
+
+    /**
+     * 计算给定参数签名与实际参数类型列表的匹配代价（越小越优先，与反射顺序无关）。
+     * 精确匹配（含基本类型与其对应包装类）代价为 0；宽化与子类次之；Object 兜底与窄化代价最高。
+     */
+    public static int matchCost(Class<?>[] paramTypes, boolean varArgs, Class<?>[] argTypes) {
+        int cost = varArgs ? 1000 : 0;
+        if (argTypes == null) {
+            return cost;
+        }
+        int fixedCount = varArgs ? paramTypes.length - 1 : paramTypes.length;
+        int compareCount = Math.min(fixedCount, argTypes.length);
+        for (int i = 0; i < compareCount; i++) {
+            cost += argumentCost(paramTypes[i], argTypes[i]);
+        }
+        if (varArgs && paramTypes.length > 0) {
+            Class<?> varParam = paramTypes[paramTypes.length - 1];
+            if (argTypes.length == paramTypes.length && argTypes[fixedCount] != null
+                    && varParam.isAssignableFrom(argTypes[fixedCount])) {
+                cost += argumentCost(varParam, argTypes[fixedCount]);
+            } else {
+                Class<?> component = varParam.getComponentType();
+                for (int i = fixedCount; i < argTypes.length; i++) {
+                    cost += argumentCost(component, argTypes[i]);
+                }
+            }
+        }
+        return cost;
+    }
+
+    private static int argumentCost(Class<?> target, Class<?> source) {
+        if (source == null) {
+            return target == Object.class ? 5 : 1;
+        }
+        if (target == source) {
+            return 0;
+        }
+        if (isBoxedPair(target, source)) {
+            return 0;
+        }
+        if (source == Object.class) {
+            // 编译期动态 Any 参数：不偏向某个具体重载，留给后续 isMoreSpecific 与运行期决定
+            return target == Object.class ? 1 : 0;
+        }
+        int targetRank = numericRank(target);
+        int sourceRank = numericRank(source);
+        if (targetRank >= 0 && sourceRank >= 0) {
+            if (targetRank == sourceRank) {
+                return 0;
+            }
+            if (targetRank > sourceRank) {
+                // 合法宽化：跨越层级越少代价越低（如 int->long 优于 int->double）
+                return 1 + (targetRank - sourceRank);
+            }
+            // 窄化转换（如 double->float、long->int）仅在无非窄化重载时进入，代价最高
+            return 20 + (sourceRank - targetRank);
+        }
+        if (target == Object.class) {
+            return 10;
+        }
+        if (target.isAssignableFrom(source)) {
+            return target.isInterface() ? 3 : 2;
+        }
+        return 15;
+    }
+
+    private static boolean isBoxedPair(Class<?> a, Class<?> b) {
+        return (a == int.class && b == Integer.class) || (a == Integer.class && b == int.class)
+                || (a == long.class && b == Long.class) || (a == Long.class && b == long.class)
+                || (a == double.class && b == Double.class) || (a == Double.class && b == double.class)
+                || (a == float.class && b == Float.class) || (a == Float.class && b == float.class)
+                || (a == boolean.class && b == Boolean.class) || (a == Boolean.class && b == boolean.class)
+                || (a == byte.class && b == Byte.class) || (a == Byte.class && b == byte.class)
+                || (a == short.class && b == Short.class) || (a == Short.class && b == short.class)
+                || (a == char.class && b == Character.class) || (a == Character.class && b == char.class);
+    }
+
+    private static int numericRank(Class<?> type) {
+        if (type == byte.class || type == Byte.class) return 0;
+        if (type == short.class || type == Short.class) return 1;
+        if (type == int.class || type == Integer.class) return 2;
+        if (type == long.class || type == Long.class) return 3;
+        if (type == float.class || type == Float.class) return 4;
+        if (type == double.class || type == Double.class) return 5;
+        return -1;
     }
 
     private static boolean isMoreSpecific(Class<?>[] aParams, boolean aVarArgs,
@@ -218,6 +325,10 @@ public final class JavaOverloadResolver {
         // the call for runtime overload selection instead of rejecting it here.
         if (source == Object.class) return true;
         if (target == Object.class) return true;
+        if (target == short.class || target == Short.class) {
+            return source == Short.class || source == short.class
+                    || source == Byte.class || source == byte.class;
+        }
         if (target == int.class || target == Integer.class) {
             return source == Integer.class || source == int.class
                     || source == Short.class || source == short.class
@@ -229,23 +340,24 @@ public final class JavaOverloadResolver {
                     || source == Short.class || source == short.class
                     || source == Byte.class || source == byte.class;
         }
-        if (target == double.class || target == Double.class) {
-            return source == Double.class || source == double.class
-                    || source == int.class || source == Integer.class
-                    || source == long.class || source == Long.class
-                    || source == float.class || source == Float.class;
-        }
         if (target == float.class || target == Float.class) {
             return source == Float.class || source == float.class
                     || source == int.class || source == Integer.class
                     || source == long.class || source == Long.class
-                    || source == double.class || source == Double.class;
+                    || source == Short.class || source == short.class
+                    || source == Byte.class || source == byte.class;
+        }
+        if (target == double.class || target == Double.class) {
+            return source == Double.class || source == double.class
+                    || source == float.class || source == Float.class
+                    || source == int.class || source == Integer.class
+                    || source == long.class || source == Long.class
+                    || source == Short.class || source == short.class
+                    || source == Byte.class || source == byte.class;
         }
         if (target == boolean.class) return source == Boolean.class;
         if (target == char.class) return source == Character.class;
-        if (target == byte.class) return source == Byte.class;
-        if (target == short.class) return source == Short.class;
-        if (target == Integer.class) return source == int.class;
+        if (target == byte.class || target == Byte.class) return source == Byte.class || source == byte.class;
         if (target == Boolean.class) return source == boolean.class;
         if (target == Character.class) return source == char.class;
         if (target == com.novalang.runtime.ScriptFunction.class && source != null

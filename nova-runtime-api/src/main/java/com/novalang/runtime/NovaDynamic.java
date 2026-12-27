@@ -1,6 +1,7 @@
 package com.novalang.runtime;
 
 import com.novalang.runtime.host.JavaExtensionPropertyDescriptor;
+import com.novalang.runtime.resolution.JavaOverloadResolver;
 import com.novalang.runtime.resolution.MethodNameCanonicalizer;
 import com.novalang.runtime.resolution.PublicMethodResolver;
 import com.novalang.runtime.resolution.StdlibMethodResolver;
@@ -1635,6 +1636,144 @@ public final class NovaDynamic {
         return handle;
     }
 
+    /**
+     * 对数值参数位插入宽化/窄化转换过滤器。
+     * MethodHandle.asType(Object -> float/double/long/...) 仅做精确装箱拆箱，
+     * 传入不同 Number 子类（如 Integer -> double、Double -> float）时会抛 ClassCastException。
+     */
+    private static MethodHandle wrapNumericFilters(MethodHandle handle, Method method) {
+        Class<?>[] paramTypes = method.getParameterTypes();
+        boolean isStatic = java.lang.reflect.Modifier.isStatic(method.getModifiers());
+        int offset = isStatic ? 0 : 1;
+        int limit = method.isVarArgs() ? paramTypes.length - 1 : paramTypes.length;
+        boolean filtered = false;
+        boolean wasVarargs = handle.isVarargsCollector();
+        for (int i = 0; i < limit; i++) {
+            MethodHandle filter = numericFilterFor(paramTypes[i]);
+            if (filter != null) {
+                handle = MethodHandles.filterArguments(handle, offset + i, filter);
+                filtered = true;
+            }
+        }
+        if (filtered && wasVarargs) {
+            handle = handle.asVarargsCollector(paramTypes[paramTypes.length - 1]);
+        }
+        return handle;
+    }
+
+    private static MethodHandle numericFilterFor(Class<?> paramType) {
+        if (paramType == double.class) return ADAPT_TO_DOUBLE;
+        if (paramType == Double.class) return ADAPT_TO_BOXED_DOUBLE;
+        if (paramType == float.class) return ADAPT_TO_FLOAT;
+        if (paramType == Float.class) return ADAPT_TO_BOXED_FLOAT;
+        if (paramType == long.class) return ADAPT_TO_LONG;
+        if (paramType == Long.class) return ADAPT_TO_BOXED_LONG;
+        if (paramType == int.class) return ADAPT_TO_INT;
+        if (paramType == Integer.class) return ADAPT_TO_BOXED_INT;
+        if (paramType == short.class) return ADAPT_TO_SHORT;
+        if (paramType == Short.class) return ADAPT_TO_BOXED_SHORT;
+        if (paramType == byte.class) return ADAPT_TO_BYTE;
+        if (paramType == Byte.class) return ADAPT_TO_BOXED_BYTE;
+        return null;
+    }
+
+    private static final MethodHandle ADAPT_TO_DOUBLE = findOwnStatic(
+            "adaptToDouble", MethodType.methodType(double.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_DOUBLE = findOwnStatic(
+            "adaptToBoxedDouble", MethodType.methodType(Double.class, Object.class));
+    private static final MethodHandle ADAPT_TO_FLOAT = findOwnStatic(
+            "adaptToFloat", MethodType.methodType(float.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_FLOAT = findOwnStatic(
+            "adaptToBoxedFloat", MethodType.methodType(Float.class, Object.class));
+    private static final MethodHandle ADAPT_TO_LONG = findOwnStatic(
+            "adaptToLong", MethodType.methodType(long.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_LONG = findOwnStatic(
+            "adaptToBoxedLong", MethodType.methodType(Long.class, Object.class));
+    private static final MethodHandle ADAPT_TO_INT = findOwnStatic(
+            "adaptToInt", MethodType.methodType(int.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_INT = findOwnStatic(
+            "adaptToBoxedInt", MethodType.methodType(Integer.class, Object.class));
+    private static final MethodHandle ADAPT_TO_SHORT = findOwnStatic(
+            "adaptToShort", MethodType.methodType(short.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_SHORT = findOwnStatic(
+            "adaptToBoxedShort", MethodType.methodType(Short.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BYTE = findOwnStatic(
+            "adaptToByte", MethodType.methodType(byte.class, Object.class));
+    private static final MethodHandle ADAPT_TO_BOXED_BYTE = findOwnStatic(
+            "adaptToBoxedByte", MethodType.methodType(Byte.class, Object.class));
+
+    private static double adaptToDouble(Object value) {
+        if (value instanceof Double) return (Double) value;
+        if (value instanceof Number) return ((Number) value).doubleValue();
+        return (Double) value;
+    }
+
+    private static Double adaptToBoxedDouble(Object value) {
+        if (value == null || value instanceof Double) return (Double) value;
+        if (value instanceof Number) return ((Number) value).doubleValue();
+        return (Double) value;
+    }
+
+    private static float adaptToFloat(Object value) {
+        if (value instanceof Float) return (Float) value;
+        if (value instanceof Number) return ((Number) value).floatValue();
+        return (Float) value;
+    }
+
+    private static Float adaptToBoxedFloat(Object value) {
+        if (value == null || value instanceof Float) return (Float) value;
+        if (value instanceof Number) return ((Number) value).floatValue();
+        return (Float) value;
+    }
+
+    private static long adaptToLong(Object value) {
+        if (value instanceof Long) return (Long) value;
+        if (value instanceof Number) return ((Number) value).longValue();
+        return (Long) value;
+    }
+
+    private static Long adaptToBoxedLong(Object value) {
+        if (value == null || value instanceof Long) return (Long) value;
+        if (value instanceof Number) return ((Number) value).longValue();
+        return (Long) value;
+    }
+
+    private static int adaptToInt(Object value) {
+        if (value instanceof Integer) return (Integer) value;
+        if (value instanceof Number) return ((Number) value).intValue();
+        return (Integer) value;
+    }
+
+    private static Integer adaptToBoxedInt(Object value) {
+        if (value == null || value instanceof Integer) return (Integer) value;
+        if (value instanceof Number) return ((Number) value).intValue();
+        return (Integer) value;
+    }
+
+    private static short adaptToShort(Object value) {
+        if (value instanceof Short) return (Short) value;
+        if (value instanceof Number) return ((Number) value).shortValue();
+        return (Short) value;
+    }
+
+    private static Short adaptToBoxedShort(Object value) {
+        if (value == null || value instanceof Short) return (Short) value;
+        if (value instanceof Number) return ((Number) value).shortValue();
+        return (Short) value;
+    }
+
+    private static byte adaptToByte(Object value) {
+        if (value instanceof Byte) return (Byte) value;
+        if (value instanceof Number) return ((Number) value).byteValue();
+        return (Byte) value;
+    }
+
+    private static Byte adaptToBoxedByte(Object value) {
+        if (value == null || value instanceof Byte) return (Byte) value;
+        if (value instanceof Number) return ((Number) value).byteValue();
+        return (Byte) value;
+    }
+
     /** ARRAY_ADAPT_SINGLE 的 MethodHandle：用于 filterArguments */
     private static final MethodHandle ARRAY_ADAPT_SINGLE;
     static {
@@ -1915,22 +2054,82 @@ public final class NovaDynamic {
      * 返回签名 (Object receiver, Object... args) → Object，receiver 位置传 Class 对象。
      * 用于 NovaBootstrap 穿透 NovaJavaClass 安装内联缓存。
      */
+    /**
+     * 判断给定类上指定方法名在目标参数个数下是否存在多个不同参数签名的重载。
+     * 用于 NovaBootstrap 决定是否需要对实参类型安装内联缓存 guard。
+     */
+    static boolean hasMultipleOverloads(Class<?> clazz, String methodName, int arity, boolean isStatic) {
+        if (clazz == null || arity <= 0) {
+            return false;
+        }
+        int matched = countDistinctOverloads(clazz, methodName, arity, isStatic);
+        if (matched > 1) {
+            return true;
+        }
+        if (matched == 0 && !isStatic) {
+            String aliased = resolveMethodAlias(methodName);
+            if (aliased != null) {
+                return countDistinctOverloads(clazz, aliased, arity, false) > 1;
+            }
+        }
+        return false;
+    }
+
+    private static int countDistinctOverloads(Class<?> clazz, String methodName, int arity, boolean isStatic) {
+        List<Method> candidates = getMethodIndex(clazz).get(methodName);
+        if (candidates == null || candidates.size() <= 1) {
+            return candidates == null ? 0 : candidates.size();
+        }
+        Class<?>[] firstParams = null;
+        boolean firstVarArgs = false;
+        int distinct = 0;
+        for (Method m : candidates) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) != isStatic) {
+                continue;
+            }
+            boolean arityMatches = m.isVarArgs()
+                    ? arity >= m.getParameterCount() - 1
+                    : m.getParameterCount() == arity;
+            if (!arityMatches) {
+                continue;
+            }
+            Class<?>[] params = m.getParameterTypes();
+            if (distinct == 0) {
+                firstParams = params;
+                firstVarArgs = m.isVarArgs();
+                distinct = 1;
+            } else if (m.isVarArgs() != firstVarArgs || !java.util.Arrays.equals(firstParams, params)) {
+                return 2;
+            }
+        }
+        return distinct;
+    }
+
     public static MethodHandle resolveStaticForCallSite(Class<?> javaClass, String methodName,
                                                          int arity, Object[] args) {
-        // 从候选方法中找匹配的静态方法（使用 isArgsCompatible 精确匹配参数类型）
+        List<Method> indexed = getMethodIndex(javaClass).get(methodName);
+        if (indexed == null) return null;
+
+        // 1. 精确/宽化匹配（非 varargs）
         List<Method> candidates = new ArrayList<>();
-        for (Method m : javaClass.getMethods()) {
-            if (m.getName().equals(methodName)
-                    && java.lang.reflect.Modifier.isStatic(m.getModifiers())
-                    && isArgsCompatible(m, args)) {
+        for (Method m : indexed) {
+            if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) && isArgsCompatible(m, args)) {
                 candidates.add(m);
             }
         }
+        // 2. 窄化匹配（非 varargs）
         if (candidates.isEmpty()) {
-            // 回退：仅按参数数量匹配
-            for (Method m : javaClass.getMethods()) {
-                if (m.getName().equals(methodName)
-                        && java.lang.reflect.Modifier.isStatic(m.getModifiers())
+            for (Method m : indexed) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers()) && isArgsCompatibleWithNarrowing(m, args)) {
+                    candidates.add(m);
+                }
+            }
+        }
+        // 3. 回退：仅按参数数量匹配
+        if (candidates.isEmpty()) {
+            for (Method m : indexed) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && !m.isVarArgs()
                         && m.getParameterCount() == arity) {
                     candidates.add(m);
                 }
@@ -1938,12 +2137,13 @@ public final class NovaDynamic {
         }
         if (candidates.isEmpty()) return null;
 
-        Method best = candidates.size() == 1 ? candidates.get(0) : selectMostSpecific(candidates);
-        // SAM 适配烘焙进 MethodHandle
+        Method best = candidates.size() == 1 ? candidates.get(0) : selectMostSpecific(candidates, args);
+        // SAM / 数组 / 数值适配烘焙进 MethodHandle
         MethodHandle handle = unreflectWithFallback(best);
         if (handle == null) return null;
         handle = wrapSamFilters(handle, best);
         handle = wrapArrayFilters(handle, best);
+        handle = wrapNumericFilters(handle, best);
         try {
             MethodType staticType = MethodType.genericMethodType(arity);
             MethodHandle adapted = handle.asType(staticType);
@@ -2146,12 +2346,22 @@ public final class NovaDynamic {
                 }
             }
         }
+        // 3. 窄化匹配（非 varargs，如 double -> float）
+        if (matches.isEmpty()) {
+            for (Method m : candidates) {
+                if (java.lang.reflect.Modifier.isStatic(m.getModifiers())
+                        && isArgsCompatibleWithNarrowing(m, args)) {
+                    matches.add(m);
+                }
+            }
+        }
         if (matches.isEmpty()) return null;
-        Method best = matches.size() == 1 ? matches.get(0) : selectMostSpecific(matches);
+        Method best = matches.size() == 1 ? matches.get(0) : selectMostSpecific(matches, args);
         MethodHandle handle = toMethodHandle(best);
         if (handle != null) {
             handle = wrapSamFilters(handle, best);
             handle = wrapArrayFilters(handle, best);
+            handle = wrapNumericFilters(handle, best);
         }
         return handle;
     }
@@ -2349,13 +2559,22 @@ public final class NovaDynamic {
                 }
             }
         }
+        // 3. 窄化匹配（非 varargs，如 double -> float）
+        if (matches.isEmpty()) {
+            for (Method m : candidates) {
+                if (isArgsCompatibleWithNarrowing(m, args)) {
+                    matches.add(m);
+                }
+            }
+        }
         if (matches.isEmpty()) return null;
-        Method best = matches.size() == 1 ? matches.get(0) : selectMostSpecific(matches);
-        // SAM 适配烘焙进 MethodHandle：缓存命中后自动执行
+        Method best = matches.size() == 1 ? matches.get(0) : selectMostSpecific(matches, args);
+        // SAM / 数组 / 数值适配烘焙进 MethodHandle：缓存命中后自动执行
         MethodHandle handle = toMethodHandle(best);
         if (handle != null) {
             handle = wrapSamFilters(handle, best);
             handle = wrapArrayFilters(handle, best);
+            handle = wrapNumericFilters(handle, best);
         }
         return handle;
     }
@@ -2396,14 +2615,72 @@ public final class NovaDynamic {
         }
     }
 
-    private static Method selectMostSpecific(List<Method> methods) {
+    private static Method selectMostSpecific(List<Method> methods, Object[] args) {
+        Class<?>[] argTypes = extractArgTypes(args);
         Method best = methods.get(0);
+        int bestCost = JavaOverloadResolver.matchCost(best.getParameterTypes(), best.isVarArgs(), argTypes);
         for (int i = 1; i < methods.size(); i++) {
-            if (isMoreSpecific(methods.get(i), best)) {
-                best = methods.get(i);
+            Method candidate = methods.get(i);
+            int candidateCost = JavaOverloadResolver.matchCost(candidate.getParameterTypes(), candidate.isVarArgs(), argTypes);
+            if (candidateCost < bestCost) {
+                best = candidate;
+                bestCost = candidateCost;
+                continue;
+            }
+            if (candidateCost > bestCost) {
+                continue;
+            }
+            if (isMoreSpecific(candidate, best)) {
+                best = candidate;
+                continue;
+            }
+            if (java.util.Arrays.equals(candidate.getParameterTypes(), best.getParameterTypes())
+                    && isPreferredOverload(candidate, best)) {
+                best = candidate;
             }
         }
         return best;
+    }
+
+    private static Class<?>[] extractArgTypes(Object[] args) {
+        if (args == null || args.length == 0) {
+            return EMPTY_TYPES;
+        }
+        Class<?>[] types = new Class<?>[args.length];
+        for (int i = 0; i < args.length; i++) {
+            types[i] = args[i] != null ? args[i].getClass() : null;
+        }
+        return types;
+    }
+
+    private static boolean isPreferredOverload(Method candidate, Method incumbent) {
+        if (candidate.isBridge() != incumbent.isBridge()) {
+            return !candidate.isBridge();
+        }
+        if (candidate.isSynthetic() != incumbent.isSynthetic()) {
+            return !candidate.isSynthetic();
+        }
+        Class<?> candidateReturn = candidate.getReturnType();
+        Class<?> incumbentReturn = incumbent.getReturnType();
+        if (!candidateReturn.equals(incumbentReturn)) {
+            if (incumbentReturn.isAssignableFrom(candidateReturn)) {
+                return true;
+            }
+            if (candidateReturn.isAssignableFrom(incumbentReturn)) {
+                return false;
+            }
+        }
+        Class<?> candidateOwner = candidate.getDeclaringClass();
+        Class<?> incumbentOwner = incumbent.getDeclaringClass();
+        if (!candidateOwner.equals(incumbentOwner)) {
+            if (incumbentOwner.isAssignableFrom(candidateOwner)) {
+                return true;
+            }
+            if (candidateOwner.isAssignableFrom(incumbentOwner)) {
+                return false;
+            }
+        }
+        return false;
     }
 
     private static boolean isMoreSpecific(Method a, Method b) {
@@ -2479,8 +2756,38 @@ public final class NovaDynamic {
             return false;
         }
         for (int i = 0; i < args.length; i++) {
-            if (args[i] != null && !isAssignable(paramTypes[i], args[i].getClass())) {
+            if (args[i] == null) {
+                if (paramTypes[i].isPrimitive()) {
+                    return false;
+                }
+                continue;
+            }
+            if (!isAssignable(paramTypes[i], args[i].getClass())) {
                 // SAM 适配：FunctionN/NovaCallable 可以赋值给函数式接口
+                if (!SamAdapter.isSamAssignable(paramTypes[i], args[i])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isArgsCompatibleWithNarrowing(Method method, Object[] args) {
+        if (method.isVarArgs()) {
+            return false;
+        }
+        Class<?>[] paramTypes = method.getParameterTypes();
+        if (paramTypes.length != args.length) {
+            return false;
+        }
+        for (int i = 0; i < args.length; i++) {
+            if (args[i] == null) {
+                if (paramTypes[i].isPrimitive()) {
+                    return false;
+                }
+                continue;
+            }
+            if (!isAssignableWithNarrowing(paramTypes[i], args[i].getClass())) {
                 if (!SamAdapter.isSamAssignable(paramTypes[i], args[i])) {
                     return false;
                 }
@@ -2503,39 +2810,44 @@ public final class NovaDynamic {
         if (target == Object.class) {
             return true;
         }
-        if (target == int.class) {
-            return source == Integer.class;
+        if (target == byte.class || target == Byte.class) {
+            return source == Byte.class || source == byte.class;
+        }
+        if (target == short.class || target == Short.class) {
+            return source == Short.class || source == short.class
+                || source == Byte.class || source == byte.class;
+        }
+        if (target == int.class || target == Integer.class) {
+            return source == Integer.class || source == int.class
+                || source == Short.class || source == short.class
+                || source == Byte.class || source == byte.class;
         }
         if (target == long.class || target == Long.class) {
             return source == Long.class || source == long.class
-                || source == int.class || source == Integer.class;
-        }
-        if (target == double.class || target == Double.class) {
-            return source == Double.class || source == double.class
                 || source == int.class || source == Integer.class
-                || source == long.class || source == Long.class
-                || source == float.class || source == Float.class;
+                || source == Short.class || source == short.class
+                || source == Byte.class || source == byte.class;
         }
         if (target == float.class || target == Float.class) {
             return source == Float.class || source == float.class
                 || source == int.class || source == Integer.class
                 || source == long.class || source == Long.class
-                || source == double.class || source == Double.class;
+                || source == Short.class || source == short.class
+                || source == Byte.class || source == byte.class;
+        }
+        if (target == double.class || target == Double.class) {
+            return source == Double.class || source == double.class
+                || source == float.class || source == Float.class
+                || source == int.class || source == Integer.class
+                || source == long.class || source == Long.class
+                || source == Short.class || source == short.class
+                || source == Byte.class || source == byte.class;
         }
         if (target == boolean.class) {
             return source == Boolean.class;
         }
         if (target == char.class) {
             return source == Character.class;
-        }
-        if (target == byte.class) {
-            return source == Byte.class;
-        }
-        if (target == short.class) {
-            return source == Short.class;
-        }
-        if (target == Integer.class) {
-            return source == int.class;
         }
         if (target == Boolean.class) {
             return source == boolean.class;
@@ -2548,6 +2860,29 @@ public final class NovaDynamic {
                 || NovaList.class.isAssignableFrom(source)
                 || NovaArray.class.isAssignableFrom(source))) {
             return true;
+        }
+        return false;
+    }
+
+    private static boolean isAssignableWithNarrowing(Class<?> target, Class<?> source) {
+        if (isAssignable(target, source)) {
+            return true;
+        }
+        if (source == null) {
+            return false;
+        }
+        if (target == int.class || target == Integer.class) {
+            return source == Long.class || source == long.class
+                || source == Double.class || source == double.class
+                || source == Float.class || source == float.class;
+        }
+        if (target == float.class || target == Float.class) {
+            return source == Double.class || source == double.class;
+        }
+        if (target == short.class || target == Short.class
+                || target == byte.class || target == Byte.class) {
+            return source == Long.class || source == long.class
+                || source == Integer.class || source == int.class;
         }
         return false;
     }
@@ -2722,8 +3057,38 @@ public final class NovaDynamic {
                 reorderedMap.put(m, rArgs);
             }
         }
+        if (compatible.isEmpty()) {
+            for (Method m : sizeMatches) {
+                java.lang.reflect.Parameter[] ps = m.getParameters();
+                Object[] rArgs = reorderNamedArgs(ps, allArgs, positionalCount, namedKeys);
+                if (rArgs == null) continue;
+                if (isArgsCompatibleWithNarrowing(m, rArgs)) {
+                    compatible.add(m);
+                    reorderedMap.put(m, rArgs);
+                }
+            }
+        }
         if (!compatible.isEmpty()) {
-            best = compatible.size() == 1 ? compatible.get(0) : selectMostSpecific(compatible);
+            if (compatible.size() == 1) {
+                best = compatible.get(0);
+            } else {
+                best = compatible.get(0);
+                int bestCost = JavaOverloadResolver.matchCost(
+                        best.getParameterTypes(), best.isVarArgs(), extractArgTypes(reorderedMap.get(best)));
+                for (int i = 1; i < compatible.size(); i++) {
+                    Method candidate = compatible.get(i);
+                    int candidateCost = JavaOverloadResolver.matchCost(
+                            candidate.getParameterTypes(), candidate.isVarArgs(), extractArgTypes(reorderedMap.get(candidate)));
+                    if (candidateCost < bestCost
+                            || (candidateCost == bestCost && isMoreSpecific(candidate, best))
+                            || (candidateCost == bestCost
+                                    && java.util.Arrays.equals(candidate.getParameterTypes(), best.getParameterTypes())
+                                    && isPreferredOverload(candidate, best))) {
+                        best = candidate;
+                        bestCost = candidateCost;
+                    }
+                }
+            }
             reordered = reorderedMap.get(best);
         }
         // 回退：没有类型兼容的 → 尝试只按名字匹配（可能缺参数名元数据）
@@ -2760,6 +3125,7 @@ public final class NovaDynamic {
         }
         handle = wrapSamFilters(handle, best);
         handle = wrapArrayFilters(handle, best);
+        handle = wrapNumericFilters(handle, best);
 
         try {
             return handle.invokeWithArguments(buildArgs(receiver, reordered));
