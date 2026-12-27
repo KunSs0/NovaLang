@@ -3,6 +3,7 @@ package com.novalang.runtime;
 import com.novalang.runtime.stdlib.NovaScopeFunctions;
 
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,8 +24,35 @@ public class NovaScriptContext implements NovaDynamicObject {
 
     private static final ThreadLocal<NovaScriptContext> CURRENT = new ThreadLocal<>();
 
-    private Map<String, Object> bindings = new ConcurrentHashMap<>();
+    // 注册时冻结键值映射。值对象保持原身份，调用之间只共享这一层。
+    private final Map<String, Object> captured;
+    private volatile Map<String, Object> bindings;
     private ExtensionRegistry extensionRegistry;
+
+    public NovaScriptContext() {
+        this(Collections.emptyMap(), new ConcurrentHashMap<>(), null);
+    }
+
+    private NovaScriptContext(Map<String, Object> captured, Map<String, Object> bindings,
+                              ExtensionRegistry extensionRegistry) {
+        this.captured = captured;
+        this.bindings = bindings;
+        this.extensionRegistry = extensionRegistry;
+    }
+
+    private Object lookup(String name) {
+        Map<String, Object> local = bindings;
+        Object value = local == null ? null : local.get(name);
+        return value != null ? value : captured.get(name);
+    }
+
+    // 调用上下文可传播到 worker。首次写入时所有线程必须使用同一张表。
+    private synchronized Map<String, Object> initializeBindings() {
+        if (bindings == null) {
+            bindings = new ConcurrentHashMap<>();
+        }
+        return bindings;
+    }
 
     /** 获取当前线程的上下文（用于并发传播） */
     public static NovaScriptContext current() {
@@ -52,7 +80,7 @@ public class NovaScriptContext implements NovaDynamicObject {
     /** 只读取当前调用绑定，不借用其他接收者或全局注册表。 */
     @Override
     public Object getMember(String name) {
-        Object value = bindings.get(name);
+        Object value = lookup(name);
         if (value == NULL_SENTINEL) {
             return null;
         }
@@ -62,12 +90,17 @@ public class NovaScriptContext implements NovaDynamicObject {
     /** 成员写入与裸变量访问共享同一个调用绑定集合。 */
     @Override
     public void setMember(String name, Object value) {
-        bindings.put(name, value == null ? NULL_SENTINEL : value);
+        Map<String, Object> local = bindings;
+        if (local == null) {
+            local = initializeBindings();
+        }
+        local.put(name, value == null ? NULL_SENTINEL : value);
     }
 
     @Override
     public boolean hasMember(String name) {
-        return bindings.containsKey(name);
+        Map<String, Object> local = bindings;
+        return (local != null && local.containsKey(name)) || captured.containsKey(name);
     }
 
     /** 设置当前线程的上下文（用于 worker 线程继承父线程的上下文） */
@@ -79,17 +112,32 @@ public class NovaScriptContext implements NovaDynamicObject {
         }
     }
 
-    /** 克隆语言绑定并叠加本次事件绑定，保留扩展注册表。 */
+    /** 捕获当前可见绑定。嵌套注册时展平已有覆盖项，避免保留父调用。 */
+    NovaScriptContext capture() {
+        return new NovaScriptContext(snapshot(), null, extensionRegistry);
+    }
+
+    private Map<String, Object> snapshot() {
+        Map<String, Object> local = bindings;
+        if (local == null || local.isEmpty()) {
+            return captured;
+        }
+        Map<String, Object> result = new HashMap<>(captured);
+        local.forEach((name, value) -> result.put(name, value == null ? NULL_SENTINEL : value));
+        return Collections.unmodifiableMap(result);
+    }
+
+    /** 从快照创建独立调用，只复制本次新增的绑定。 */
     public NovaScriptContext withBindings(Map<String, Object> additional) {
-        NovaScriptContext copy = new NovaScriptContext();
-        for (Map.Entry<String, Object> entry : bindings.entrySet()) {
-            copy.bindings.put(entry.getKey(), entry.getValue() == null ? NULL_SENTINEL : entry.getValue());
+        Map<String, Object> local = null;
+        if (!additional.isEmpty()) {
+            local = new ConcurrentHashMap<>(additional.size());
+            for (Map.Entry<String, Object> entry : additional.entrySet()) {
+                Object value = entry.getValue();
+                local.put(entry.getKey(), value == null ? NULL_SENTINEL : value);
+            }
         }
-        copy.extensionRegistry = extensionRegistry;
-        for (Map.Entry<String, Object> entry : additional.entrySet()) {
-            copy.bindings.put(entry.getKey(), entry.getValue() == null ? NULL_SENTINEL : entry.getValue());
-        }
-        return copy;
+        return new NovaScriptContext(snapshot(), local, extensionRegistry);
     }
 
     /**
@@ -118,9 +166,7 @@ public class NovaScriptContext implements NovaDynamicObject {
      * </pre>
      */
     public static void initDirect(Map<String, Object> liveMap) {
-        NovaScriptContext ctx = new NovaScriptContext();
-        ctx.bindings = liveMap;
-        CURRENT.set(ctx);
+        CURRENT.set(new NovaScriptContext(Collections.emptyMap(), liveMap, null));
     }
 
     /**
@@ -129,7 +175,7 @@ public class NovaScriptContext implements NovaDynamicObject {
     public static Object get(String name) {
         NovaScriptContext ctx = CURRENT.get();
         if (ctx != null) {
-            Object val = ctx.bindings.get(name);
+            Object val = ctx.lookup(name);
             if (val != null) return val == NULL_SENTINEL ? null : val;
         }
         // scope receiver 字段读取（receiver.block() 内裸字段访问）
@@ -168,7 +214,7 @@ public class NovaScriptContext implements NovaDynamicObject {
         }
         NovaScriptContext ctx = CURRENT.get();
         if (ctx != null) {
-            ctx.bindings.put(name, value != null ? value : NULL_SENTINEL);
+            ctx.setMember(name, value);
         }
     }
 
@@ -192,10 +238,12 @@ public class NovaScriptContext implements NovaDynamicObject {
     public static Map<String, Object> getAll() {
         NovaScriptContext ctx = CURRENT.get();
         if (ctx == null) return new HashMap<>();
-        HashMap<String, Object> result = new HashMap<>();
-        for (Map.Entry<String, Object> e : ctx.bindings.entrySet()) {
-            result.put(e.getKey(), e.getValue() == NULL_SENTINEL ? null : e.getValue());
+        HashMap<String, Object> result = new HashMap<>(ctx.captured);
+        Map<String, Object> local = ctx.bindings;
+        if (local != null) {
+            result.putAll(local);
         }
+        result.replaceAll((name, value) -> value == NULL_SENTINEL ? null : value);
         return result;
     }
 
@@ -209,7 +257,7 @@ public class NovaScriptContext implements NovaDynamicObject {
     public static Object call(String name, Object... args) {
         NovaScriptContext ctx = CURRENT.get();
         if (ctx != null) {
-            Object func = ctx.bindings.get(name);
+            Object func = ctx.lookup(name);
             if (func instanceof NovaValue && ((NovaValue) func).isCallable()) {
                 NovaValue[] novaArgs = new NovaValue[args.length];
                 for (int i = 0; i < args.length; i++) {

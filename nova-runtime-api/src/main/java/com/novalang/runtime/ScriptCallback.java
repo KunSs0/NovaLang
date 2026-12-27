@@ -19,7 +19,7 @@ public final class ScriptCallback {
         if (currentScript == null || !context.isValid()) {
             throw new IllegalStateException("Callback requires an active script instance");
         }
-        this.script = currentScript.withBindings(Collections.emptyMap());
+        this.script = currentScript.capture();
     }
 
     public boolean isValid() {
