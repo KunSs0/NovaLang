@@ -1345,6 +1345,60 @@ class NovaLanguageServerTest {
     }
 
     @Test
+    @DisplayName("rename 在引用文件先于声明文件被索引时仍支持跨文件类成员重命名")
+    void testRenameForMemberAcrossFilesWhenCallerIndexedBeforeDeclaration() throws IOException {
+        Path workspace = Files.createTempDirectory("nova-lsp-member-rename-order");
+        Path mainFile = workspace.resolve("a_main.nova");
+        Path libFile = workspace.resolve("z_lib.nova");
+
+        String mainContent = "fun main() {\n    val g = Greeter()\n    g.greet()\n}\n";
+        Files.write(mainFile, mainContent.getBytes(StandardCharsets.UTF_8));
+        String libContent = "class Greeter {\n    fun greet() {}\n}\n";
+        Files.write(libFile, libContent.getBytes(StandardCharsets.UTF_8));
+
+        JsonObject initParams = new JsonObject();
+        initParams.addProperty("rootUri", workspace.toUri().toString());
+
+        JsonObject didOpenParams = new JsonObject();
+        JsonObject textDocument = new JsonObject();
+        textDocument.addProperty("uri", libFile.toUri().toString());
+        textDocument.addProperty("languageId", "nova");
+        textDocument.addProperty("version", 1);
+        textDocument.addProperty("text", libContent);
+        didOpenParams.add("textDocument", textDocument);
+
+        JsonObject renameParams = new JsonObject();
+        JsonObject renameTextDocument = new JsonObject();
+        renameTextDocument.addProperty("uri", libFile.toUri().toString());
+        renameParams.add("textDocument", renameTextDocument);
+        JsonObject position = new JsonObject();
+        position.addProperty("line", 1);
+        position.addProperty("character", "    fun greet() {}".indexOf("greet") + 1);
+        renameParams.add("position", position);
+        renameParams.addProperty("newName", "welcome");
+
+        byte[] input = concat(
+                encode(request(1, "initialize", initParams)),
+                encode(notification("initialized", null)),
+                encode(notification("textDocument/didOpen", didOpenParams)),
+                encode(request(2, "textDocument/rename", renameParams)),
+                encode(request(3, "shutdown", null)),
+                encode(notification("exit", null))
+        );
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        new NovaLanguageServer(new ByteArrayInputStream(input), out).run();
+
+        JsonObject[] messages = parseAllMessages(out.toByteArray());
+        JsonObject response = findResponse(messages, 2);
+
+        assertThat(response).isNotNull();
+        JsonObject changes = response.getAsJsonObject("result").getAsJsonObject("changes");
+        assertThat(changes.has(libFile.toUri().toString())).isTrue();
+        assertThat(changes.has(mainFile.toUri().toString())).isTrue();
+    }
+
+    @Test
     @DisplayName("definition 在不同 package 的同名类型中可精确跳转")
     void testDefinitionForSameNameTypeAcrossPackages() throws IOException {
         Path workspace = Files.createTempDirectory("nova-lsp-package-definition");

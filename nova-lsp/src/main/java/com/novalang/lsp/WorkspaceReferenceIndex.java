@@ -119,7 +119,7 @@ final class WorkspaceReferenceIndex {
         Program program = cached.parseResult.getProgram();
         String packageName = extractPackageName(program);
         List<ImportSpec> imports = extractImports(program);
-        List<RawReference> references = new ReferenceCollector(cached, content, imports, packageName).collect(program);
+        List<RawReference> references = new ReferenceCollector(cached, content, imports).collect(program);
 
         snapshots.put(uri, new FileSnapshot(uri, content, packageName, cached, imports, references));
         filePackages.put(uri, packageName);
@@ -264,7 +264,11 @@ final class WorkspaceReferenceIndex {
         }
 
         if (reference.containerName != null) {
-            List<ProjectIndex.SymbolEntry> members = memberCandidates(reference.name, reference.containerName);
+            String containerQualifiedName = resolveTypeQualifiedName(snapshot, reference.containerName);
+            if (containerQualifiedName == null) {
+                return null;
+            }
+            List<ProjectIndex.SymbolEntry> members = memberCandidates(reference.name, containerQualifiedName);
             if (members.size() == 1) {
                 return members.get(0);
             }
@@ -365,6 +369,48 @@ final class WorkspaceReferenceIndex {
             }
         }
         return result;
+    }
+
+    private String resolveTypeQualifiedName(FileSnapshot snapshot, String typeName) {
+        if (typeName == null || typeName.isEmpty()) {
+            return null;
+        }
+
+        if (typeName.contains(".")) {
+            ProjectIndex.SymbolEntry qualified = projectIndex.findByQualifiedName(typeName);
+            if (qualified != null) {
+                return qualified.qualifiedName;
+            }
+        }
+
+        for (ImportSpec importSpec : snapshot.imports) {
+            if (typeName.equals(importSpec.alias) || typeName.equals(importSpec.simpleName)) {
+                return importSpec.qualifiedName;
+            }
+        }
+
+        List<ProjectIndex.SymbolEntry> candidates = topLevelCandidates(typeName);
+        if (candidates.isEmpty()) {
+            return null;
+        }
+
+        for (ProjectIndex.SymbolEntry candidate : candidates) {
+            if (Objects.equals(snapshot.packageName, candidate.packageName)) {
+                return candidate.qualifiedName;
+            }
+        }
+
+        for (ImportSpec importSpec : snapshot.imports) {
+            if (importSpec.wildcard) {
+                for (ProjectIndex.SymbolEntry candidate : candidates) {
+                    if (Objects.equals(importSpec.qualifiedName, candidate.packageName)) {
+                        return candidate.qualifiedName;
+                    }
+                }
+            }
+        }
+
+        return candidates.size() == 1 ? candidates.get(0).qualifiedName : null;
     }
 
     private ProjectIndex.SymbolEntry findExactEntry(String uri, String name, SymbolKind kind, SourceLocation location) {
@@ -475,7 +521,7 @@ final class WorkspaceReferenceIndex {
         Program program = cached.parseResult.getProgram();
         String packageName = extractPackageName(program);
         List<ImportSpec> imports = extractImports(program);
-        List<RawReference> references = new ReferenceCollector(cached, content, imports, packageName).collect(program);
+        List<RawReference> references = new ReferenceCollector(cached, content, imports).collect(program);
         return new FileSnapshot(uri, content, packageName, cached, imports, references);
     }
 
@@ -483,14 +529,12 @@ final class WorkspaceReferenceIndex {
         private final DocumentManager.CachedAnalysis cached;
         private final String content;
         private final List<ImportSpec> imports;
-        private final String packageName;
         private final List<RawReference> references = new ArrayList<RawReference>();
 
-        ReferenceCollector(DocumentManager.CachedAnalysis cached, String content, List<ImportSpec> imports, String packageName) {
+        ReferenceCollector(DocumentManager.CachedAnalysis cached, String content, List<ImportSpec> imports) {
             this.cached = cached;
             this.content = content;
             this.imports = imports;
-            this.packageName = packageName;
         }
 
         List<RawReference> collect(Program program) {
@@ -584,49 +628,7 @@ final class WorkspaceReferenceIndex {
                 return null;
             }
 
-            return resolveTypeQualifiedName(baseType);
-        }
-
-        private String resolveTypeQualifiedName(String typeName) {
-            if (typeName == null || typeName.isEmpty()) {
-                return null;
-            }
-
-            if (typeName.contains(".")) {
-                ProjectIndex.SymbolEntry qualified = projectIndex.findByQualifiedName(typeName);
-                if (qualified != null) {
-                    return qualified.qualifiedName;
-                }
-            }
-
-            for (ImportSpec importSpec : imports) {
-                if (typeName.equals(importSpec.alias) || typeName.equals(importSpec.simpleName)) {
-                    return importSpec.qualifiedName;
-                }
-            }
-
-            List<ProjectIndex.SymbolEntry> candidates = topLevelCandidates(typeName);
-            if (candidates.isEmpty()) {
-                return null;
-            }
-
-            for (ProjectIndex.SymbolEntry candidate : candidates) {
-                if (Objects.equals(packageName, candidate.packageName)) {
-                    return candidate.qualifiedName;
-                }
-            }
-
-            for (ImportSpec importSpec : imports) {
-                if (importSpec.wildcard) {
-                    for (ProjectIndex.SymbolEntry candidate : candidates) {
-                        if (Objects.equals(importSpec.qualifiedName, candidate.packageName)) {
-                            return candidate.qualifiedName;
-                        }
-                    }
-                }
-            }
-
-            return candidates.size() == 1 ? candidates.get(0).qualifiedName : null;
+            return baseType;
         }
 
         private String inferVariableTypeByText(String name) {
