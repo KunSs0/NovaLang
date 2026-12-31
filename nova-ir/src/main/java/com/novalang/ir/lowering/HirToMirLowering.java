@@ -179,8 +179,64 @@ public class HirToMirLowering {
     // 块作用域深度：>0 时跳过 $ENV|defineVal/defineVar（块内变量仅通过寄存器访问）
     private int blockScopeDepth = 0;
 
-    // 可变闭包捕获: varName → 外部作用域中 Object[] box 的局部变量索引
-    private final Map<String, Integer> boxedMutableCaptures = new HashMap<>();
+    // 按函数隔离的词法作用域与可变捕获装箱状态，避免兄弟块/遮蔽块同名局部变量串槽
+    private final Map<MirFunction, FunctionScopeState> functionScopes = new IdentityHashMap<>();
+
+    private static final class FunctionScopeState {
+        final Deque<Map<String, Integer>> scopes = new ArrayDeque<>();
+        final Map<Integer, Integer> boxedLocalByOrigIndex = new HashMap<>();
+        final Set<Integer> topLevelVarLocalIndices = new HashSet<>();
+        final Set<String> boxedCaptureFields = new HashSet<>();
+        final Set<String> localCaptureFields = new HashSet<>();
+
+        FunctionScopeState() {
+            scopes.push(new HashMap<String, Integer>());
+        }
+    }
+
+    private FunctionScopeState scopeState(MirBuilder builder) {
+        MirFunction function = builder.getFunction();
+        FunctionScopeState state = functionScopes.get(function);
+        if (state == null) {
+            state = new FunctionScopeState();
+            functionScopes.put(function, state);
+        }
+        return state;
+    }
+
+    private void pushLocalScope(MirBuilder builder) {
+        scopeState(builder).scopes.push(new HashMap<String, Integer>());
+    }
+
+    private void popLocalScope(MirBuilder builder) {
+        Deque<Map<String, Integer>> scopes = scopeState(builder).scopes;
+        if (scopes.size() > 1) {
+            scopes.pop();
+        }
+    }
+
+    private void bindLocal(MirBuilder builder, String name, int localIndex) {
+        if (name != null) {
+            scopeState(builder).scopes.peek().put(name, localIndex);
+        }
+    }
+
+    private int resolveVisibleLocal(String name, MirBuilder builder) {
+        if (name == null) {
+            return -1;
+        }
+        FunctionScopeState state = functionScopes.get(builder.getFunction());
+        if (state == null) {
+            return -1;
+        }
+        for (Map<String, Integer> scope : state.scopes) {
+            Integer index = scope.get(name);
+            if (index != null) {
+                return index;
+            }
+        }
+        return -1;
+    }
 
     // 扩展属性信息（由 MirInterpreter 注册到解释器）
     private final List<MirModule.ExtensionPropertyInfo> extensionPropertyInfos = new ArrayList<>();
@@ -1742,6 +1798,7 @@ public class HirToMirLowering {
             bridge.setDefaultArgumentBridge(true);
             bridge.setOverrideDescriptor(entry.getValue());
             MirBuilder builder = new MirBuilder(bridge);
+            functionScopes.put(bridge, new FunctionScopeState());
             // 静态入口没有接收者；其余形态在局部变量 0 处分配 this
             int receiver = isStatic ? -1 : builder.newLocal("this", MirType.ofObject(owner));
             int[] arguments = new int[parameters.size()];
@@ -1749,11 +1806,13 @@ public class HirToMirLowering {
                 HirParam parameter = parameters.get(index);
                 arguments[index] = builder.newLocal(parameter.getName(), hirTypeToMir(parameter.getType()));
                 if (index < retained) {
+                    bindLocal(builder, parameter.getName(), arguments[index]);
                     continue;
                 }
                 // 省略的实参在桥接入口内按声明求值，前置参数此时仍是可用局部变量
                 int value = lowerExpr(parameter.getDefaultValue(), builder);
                 builder.emitMoveTo(value, arguments[index], source.getLocation());
+                bindLocal(builder, parameter.getName(), arguments[index]);
             }
             int result;
             if (isStatic) {
@@ -1819,12 +1878,14 @@ public class HirToMirLowering {
                     retainedParams, source.getModifiers());
             bridge.setDefaultArgumentBridge(true);
             MirBuilder builder = new MirBuilder(bridge);
+            functionScopes.put(bridge, new FunctionScopeState());
             BasicBlock entryBlock = builder.getCurrentBlock();
             builder.newLocal("this", MirType.ofObject(owner));
             int[] delegLocals = new int[parameters.size()];
             for (int i = 0; i < retained; i++) {
                 HirParam parameter = parameters.get(i);
                 delegLocals[i] = builder.newLocal(parameter.getName(), hirTypeToMir(parameter.getType()));
+                bindLocal(builder, parameter.getName(), delegLocals[i]);
             }
             for (int i = retained; i < parameters.size(); i++) {
                 HirParam parameter = parameters.get(i);
@@ -1849,6 +1910,7 @@ public class HirToMirLowering {
                 } else {
                     builder.emitMoveTo(value, argLocal, loc);
                 }
+                bindLocal(builder, parameter.getName(), argLocal);
             }
             builder.emitReturnVoid(loc);
             bridge.setDelegationArgLocals(delegLocals);
@@ -2023,7 +2085,7 @@ public class HirToMirLowering {
         }
         MirBuilder builder = new MirBuilder(func);
         scopeCallableLocals.put(func, new HashSet<Integer>());
-        boxedMutableCaptures.clear();
+        functionScopes.put(func, new FunctionScopeState());
         scriptExportedVars.clear();
 
         // 实例方法/构造器：在索引 0 处分配 this
@@ -2034,11 +2096,12 @@ public class HirToMirLowering {
         // 为参数分配局部变量
         for (int i = 0; i < params.size(); i++) {
             MirParam p = params.get(i);
-            builder.newLocal(p.getName(), p.getType());
+            int paramLocal = builder.newLocal(p.getName(), p.getType());
+            bindLocal(builder, p.getName(), paramLocal);
             // 形参在未标注类型时是动态值，仍可能在调用点传入 receiver lambda。
             // 仅限制为 FunctionType 会把 `fun Any.run(block) = this.block()` 错降为普通成员调用；
             // 但普通局部变量不会经过这里，因此不会重现 ArrayList 同名误判。
-            markScopeCallableLocal(builder, ownerClass == null ? i : i + 1);
+            markScopeCallableLocal(builder, paramLocal);
         }
 
         // 为 reified 类型参数分配 __reified_T 局部变量（运行时绑定实际类型名）
@@ -2134,8 +2197,10 @@ public class HirToMirLowering {
         MirFunction func = new MirFunction("set$" + field.getName(), MirType.ofVoid(),
                 params, field.getModifiers());
         MirBuilder builder = new MirBuilder(func);
+        functionScopes.put(func, new FunctionScopeState());
         builder.newLocal("this", MirType.ofObject(ownerClass));
-        builder.newLocal(paramName, MirType.ofObject("java/lang/Object"));
+        int paramLocal = builder.newLocal(paramName, MirType.ofObject("java/lang/Object"));
+        bindLocal(builder, paramName, paramLocal);
 
         int savedScopeDepth = blockScopeDepth;
         blockScopeDepth = 0;
@@ -2185,6 +2250,7 @@ public class HirToMirLowering {
         func.setOverrideDescriptor(nativeDesc);
 
         MirBuilder builder = new MirBuilder(func);
+        functionScopes.put(func, new FunctionScopeState());
 
         // 静态方法: 不分配 class this，参数直接从 local 0 开始
         // local 0 = $this (receiver)，后续为普通参数
@@ -2192,6 +2258,7 @@ public class HirToMirLowering {
             MirParam p = params.get(i);
             int local = builder.newLocal(p.getName(), p.getType());
             if (i > 0) {
+                bindLocal(builder, p.getName(), local);
                 // $this 是扩展接收者；其余形参可在 this.block() 语法中作为动态 callable 使用。
                 markScopeCallableLocal(builder, local);
             }
@@ -2648,11 +2715,21 @@ public class HirToMirLowering {
     }
 
     private int lowerBlock(Block block, MirBuilder builder) {
-        int last = -1;
-        for (Statement stmt : block.getStatements()) {
-            last = lowerNode(stmt, builder);
+        boolean scoped = !block.isTransparent();
+        if (scoped) {
+            pushLocalScope(builder);
         }
-        return last;
+        try {
+            int last = -1;
+            for (Statement stmt : block.getStatements()) {
+                last = lowerNode(stmt, builder);
+            }
+            return last;
+        } finally {
+            if (scoped) {
+                popLocalScope(builder);
+            }
+        }
     }
 
     private int lowerExprStmt(ExpressionStmt stmt, MirBuilder builder) {
@@ -2693,6 +2770,7 @@ public class HirToMirLowering {
                     }
                 }
                 int local = builder.newLocal(field.getName(), localType);
+                bindLocal(builder, field.getName(), local);
                 if (field.getType() instanceof FunctionType || field.getInitializer() instanceof HirLambda) {
                     markScopeCallableLocal(builder, local);
                 }
@@ -2720,6 +2798,9 @@ public class HirToMirLowering {
                 if (scriptMode && blockScopeDepth == 0
                         && "main".equals(builder.getFunction().getName())) {
                     topLevelFieldNames.put(field.getName(), field.isVal());
+                    if (!field.isVal()) {
+                        scopeState(builder).topLevelVarLocalIndices.add(local);
+                    }
                     if (field.getType() != null) {
                         topLevelFieldTypes.put(field.getName(), field.getType());
                     }
@@ -2735,7 +2816,9 @@ public class HirToMirLowering {
                 }
                 return local;
             }
-            return builder.newLocal(field.getName(), hirTypeToMir(field.getType()));
+            int local = builder.newLocal(field.getName(), hirTypeToMir(field.getType()));
+            bindLocal(builder, field.getName(), local);
+            return local;
         }
         if (decl instanceof HirFunction) {
             // 局部函数 → 编译为 lambda 类并存储到命名局部变量
@@ -2748,6 +2831,7 @@ public class HirToMirLowering {
             int preLocal = -1;
             if (isSelfRecursive) {
                 preLocal = builder.newLocal(func.getName(), MirType.ofObject("java/lang/Object"));
+                bindLocal(builder, func.getName(), preLocal);
             }
             HirLambda lambda = new HirLambda(func.getLocation(), null,
                     func.getParams(), func.getBody(), Collections.emptyList());
@@ -2761,6 +2845,7 @@ public class HirToMirLowering {
             }
             MirType lambdaType = builder.getFunction().getLocals().get(lambdaInst).getType();
             int local = builder.newLocal(func.getName(), lambdaType);
+            bindLocal(builder, func.getName(), local);
             markScopeCallableLocal(builder, local);
             builder.emitMoveTo(lambdaInst, local, func.getLocation());
             return local;
@@ -2789,8 +2874,14 @@ public class HirToMirLowering {
         // then
         builder.switchToBlock(thenBlock);
         blockScopeDepth++;
-        int thenVal = lowerNode(node.getThenBranch(), builder);
-        blockScopeDepth--;
+        pushLocalScope(builder);
+        int thenVal;
+        try {
+            thenVal = lowerNode(node.getThenBranch(), builder);
+        } finally {
+            popLocalScope(builder);
+            blockScopeDepth--;
+        }
         if (thenVal >= 0 && resultLocal >= 0 && !builder.getCurrentBlock().hasTerminator()) {
             builder.emitMoveTo(thenVal, resultLocal, loc);
         }
@@ -2803,8 +2894,13 @@ public class HirToMirLowering {
         if (node.hasElse()) {
             builder.switchToBlock(elseBlock);
             blockScopeDepth++;
-            elseVal = lowerNode(node.getElseBranch(), builder);
-            blockScopeDepth--;
+            pushLocalScope(builder);
+            try {
+                elseVal = lowerNode(node.getElseBranch(), builder);
+            } finally {
+                popLocalScope(builder);
+                blockScopeDepth--;
+            }
             if (elseVal >= 0 && resultLocal >= 0 && !builder.getCurrentBlock().hasTerminator()) {
                 builder.emitMoveTo(elseVal, resultLocal, loc);
             }
@@ -2840,7 +2936,13 @@ public class HirToMirLowering {
 
         // then 分支：计算结果并写入 resultLocal
         builder.switchToBlock(thenBlock);
-        int thenVal = lowerExpr(node.getThenExpr(), builder);
+        pushLocalScope(builder);
+        int thenVal;
+        try {
+            thenVal = lowerExpr(node.getThenExpr(), builder);
+        } finally {
+            popLocalScope(builder);
+        }
         if (thenVal >= 0) {
             builder.emitMoveTo(thenVal, resultLocal, loc);
         }
@@ -2850,7 +2952,13 @@ public class HirToMirLowering {
 
         // else 分支：计算结果并写入 resultLocal
         builder.switchToBlock(elseBlock);
-        int elseVal = lowerExpr(node.getElseExpr(), builder);
+        pushLocalScope(builder);
+        int elseVal;
+        try {
+            elseVal = lowerExpr(node.getElseExpr(), builder);
+        } finally {
+            popLocalScope(builder);
+        }
         if (elseVal >= 0) {
             builder.emitMoveTo(elseVal, resultLocal, loc);
         }
@@ -2975,13 +3083,25 @@ public class HirToMirLowering {
 
         for (Expression thenExpr : orderedExprs) {
             builder.switchToBlock(exprBlocks.get(thenExpr));
-            int val = lowerExpr(thenExpr, builder);
+            pushLocalScope(builder);
+            int val;
+            try {
+                val = lowerExpr(thenExpr, builder);
+            } finally {
+                popLocalScope(builder);
+            }
             if (val >= 0) builder.emitMoveTo(val, resultLocal, loc);
             if (!builder.getCurrentBlock().hasTerminator()) builder.emitGoto(mergeBlock.getId(), loc);
         }
 
         builder.switchToBlock(defaultBlock);
-        int elseVal = lowerExpr(elseExpr, builder);
+        pushLocalScope(builder);
+        int elseVal;
+        try {
+            elseVal = lowerExpr(elseExpr, builder);
+        } finally {
+            popLocalScope(builder);
+        }
         if (elseVal >= 0) builder.emitMoveTo(elseVal, resultLocal, loc);
         if (!builder.getCurrentBlock().hasTerminator()) builder.emitGoto(mergeBlock.getId(), loc);
 
@@ -3001,6 +3121,7 @@ public class HirToMirLowering {
 
         loopStack.push(new LoopContext(node.getLabel(), headerBlock.getId(), exitBlock.getId()));
         blockScopeDepth++;
+        pushLocalScope(builder);
         try {
             if (node.isDoWhile()) {
                 // do-while: 先执行 body
@@ -3030,6 +3151,7 @@ public class HirToMirLowering {
                 }
             }
         } finally {
+            popLocalScope(builder);
             blockScopeDepth--;
             loopStack.pop();
         }
@@ -3077,49 +3199,56 @@ public class HirToMirLowering {
                 "java/util/Iterator", "()Ljava/lang/Object;",
                 MirType.ofObject("java/lang/Object"), loc);
 
-        // 绑定循环变量
-        List<DestructuringEntry> entries = node.getEntries();
-        if (entries.size() == 1 && !entries.get(0).isNameBased()) {
-            String varName = entries.get(0).getLocalName();
-            if (varName != null) {
-                int varLocal = builder.newLocal(varName, MirType.ofObject("java/lang/Object"));
-                builder.emitMoveTo(next, varLocal, loc);
-            }
-        } else {
-            // 解构：支持位置和名称解构
-            for (int vi = 0; vi < entries.size(); vi++) {
-                DestructuringEntry entry = entries.get(vi);
-                if (entry.isSkip()) continue;
-                String varName = entry.getLocalName();
-                if (varName == null) continue;
-
-                int value;
-                if (entry.isNameBased()) {
-                    // 名称解构: NovaDynamic.getMember(next, propertyName)
-                    // 使用动态成员访问（编译模式下 next 类型为 Object，无法用 GETFIELD）
-                    int nameConst = builder.emitConstString(entry.getPropertyName(), loc);
-                    value = builder.emitInvokeStatic(
-                            "com/novalang/runtime/NovaDynamic|getMember|(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
-                            new int[]{next, nameConst}, MirType.ofObject("java/lang/Object"), loc);
-                } else {
-                    // 位置解构: componentN(next, vi+1)
-                    int nConst = builder.emitConstInt(vi + 1, loc);
-                    value = builder.emitInvokeStatic(
-                            "com/novalang/runtime/NovaCollections|componentN|(Ljava/lang/Object;I)Ljava/lang/Object;",
-                            new int[]{next, nConst}, MirType.ofObject("java/lang/Object"), loc);
-                }
-                int varLocal = builder.newLocal(varName, MirType.ofObject("java/lang/Object"));
-                builder.emitMoveTo(value, varLocal, loc);
-            }
-        }
-
-        loopStack.push(new LoopContext(node.getLabel(), headerBlock.getId(), exitBlock.getId()));
-        blockScopeDepth++;
+        // 绑定循环变量（置于独立的循环词法作用域内，避免循环变量泄漏到后续语句）
+        pushLocalScope(builder);
         try {
-            lowerNode(node.getBody(), builder);
+            List<DestructuringEntry> entries = node.getEntries();
+            if (entries.size() == 1 && !entries.get(0).isNameBased()) {
+                String varName = entries.get(0).getLocalName();
+                if (varName != null) {
+                    int varLocal = builder.newLocal(varName, MirType.ofObject("java/lang/Object"));
+                    bindLocal(builder, varName, varLocal);
+                    builder.emitMoveTo(next, varLocal, loc);
+                }
+            } else {
+                // 解构：支持位置和名称解构
+                for (int vi = 0; vi < entries.size(); vi++) {
+                    DestructuringEntry entry = entries.get(vi);
+                    if (entry.isSkip()) continue;
+                    String varName = entry.getLocalName();
+                    if (varName == null) continue;
+
+                    int value;
+                    if (entry.isNameBased()) {
+                        // 名称解构: NovaDynamic.getMember(next, propertyName)
+                        // 使用动态成员访问（编译模式下 next 类型为 Object，无法用 GETFIELD）
+                        int nameConst = builder.emitConstString(entry.getPropertyName(), loc);
+                        value = builder.emitInvokeStatic(
+                                "com/novalang/runtime/NovaDynamic|getMember|(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                                new int[]{next, nameConst}, MirType.ofObject("java/lang/Object"), loc);
+                    } else {
+                        // 位置解构: componentN(next, vi+1)
+                        int nConst = builder.emitConstInt(vi + 1, loc);
+                        value = builder.emitInvokeStatic(
+                                "com/novalang/runtime/NovaCollections|componentN|(Ljava/lang/Object;I)Ljava/lang/Object;",
+                                new int[]{next, nConst}, MirType.ofObject("java/lang/Object"), loc);
+                    }
+                    int varLocal = builder.newLocal(varName, MirType.ofObject("java/lang/Object"));
+                    bindLocal(builder, varName, varLocal);
+                    builder.emitMoveTo(value, varLocal, loc);
+                }
+            }
+
+            loopStack.push(new LoopContext(node.getLabel(), headerBlock.getId(), exitBlock.getId()));
+            blockScopeDepth++;
+            try {
+                lowerNode(node.getBody(), builder);
+            } finally {
+                blockScopeDepth--;
+                loopStack.pop();
+            }
         } finally {
-            blockScopeDepth--;
-            loopStack.pop();
+            popLocalScope(builder);
         }
         if (!builder.getCurrentBlock().hasTerminator()) {
             builder.emitGoto(headerBlock.getId(), loc);
@@ -3139,54 +3268,60 @@ public class HirToMirLowering {
         int start = lowerExpr(range.getStart(), builder);
         int end = lowerExpr(range.getEnd(), builder);
 
-        // 创建循环变量（INT 类型，避免装箱开销）
-        String varName = node.getEntries().get(0).getLocalName();
-        int loopVar = builder.newLocal(varName, MirType.ofInt());
-        builder.emitMoveTo(start, loopVar, loc);
-
-        BasicBlock headerBlock = builder.newBlock();
-        BasicBlock bodyBlock = builder.newBlock();
-        BasicBlock exitBlock = builder.newBlock();
-
-        builder.emitGoto(headerBlock.getId(), loc);
-
-        // header: check loopVar <= end (inclusive) 或 < end (exclusive)
-        builder.switchToBlock(headerBlock);
-        BinaryOp cmpOp = range.isEndExclusive() ? BinaryOp.LT : BinaryOp.LE;
-        int cond = builder.emitBinary(cmpOp, loopVar, end, MirType.ofBoolean(), loc);
-        builder.emitBranch(cond, bodyBlock.getId(), exitBlock.getId(), loc);
-
-        // body
-        builder.switchToBlock(bodyBlock);
-
-        // continue 应跳转到递增+header，而非直接跳 header（否则跳过 i++）
-        BasicBlock incrBlock = builder.newBlock();
-        loopStack.push(new LoopContext(node.getLabel(), incrBlock.getId(), exitBlock.getId()));
-        blockScopeDepth++;
+        // 创建循环变量（INT 类型，避免装箱开销；置于独立词法作用域）
+        pushLocalScope(builder);
         try {
-            lowerNode(node.getBody(), builder);
+            String varName = node.getEntries().get(0).getLocalName();
+            int loopVar = builder.newLocal(varName, MirType.ofInt());
+            bindLocal(builder, varName, loopVar);
+            builder.emitMoveTo(start, loopVar, loc);
+
+            BasicBlock headerBlock = builder.newBlock();
+            BasicBlock bodyBlock = builder.newBlock();
+            BasicBlock exitBlock = builder.newBlock();
+
+            builder.emitGoto(headerBlock.getId(), loc);
+
+            // header: check loopVar <= end (inclusive) 或 < end (exclusive)
+            builder.switchToBlock(headerBlock);
+            BinaryOp cmpOp = range.isEndExclusive() ? BinaryOp.LT : BinaryOp.LE;
+            int cond = builder.emitBinary(cmpOp, loopVar, end, MirType.ofBoolean(), loc);
+            builder.emitBranch(cond, bodyBlock.getId(), exitBlock.getId(), loc);
+
+            // body
+            builder.switchToBlock(bodyBlock);
+
+            // continue 应跳转到递增+header，而非直接跳 header（否则跳过 i++）
+            BasicBlock incrBlock = builder.newBlock();
+            loopStack.push(new LoopContext(node.getLabel(), incrBlock.getId(), exitBlock.getId()));
+            blockScopeDepth++;
+            try {
+                lowerNode(node.getBody(), builder);
+            } finally {
+                blockScopeDepth--;
+                loopStack.pop();
+            }
+
+            if (!builder.getCurrentBlock().hasTerminator()) {
+                builder.emitGoto(incrBlock.getId(), loc);
+            }
+
+            // 递增循环变量（支持 step）
+            builder.switchToBlock(incrBlock);
+            int stepVal;
+            if (range.hasStep()) {
+                stepVal = lowerExpr(range.getStep(), builder);
+            } else {
+                stepVal = builder.emitConstInt(1, loc);
+            }
+            int incremented = builder.emitBinary(BinaryOp.ADD, loopVar, stepVal, MirType.ofInt(), loc);
+            builder.emitMoveTo(incremented, loopVar, loc);
+            builder.emitGoto(headerBlock.getId(), loc);
+
+            builder.switchToBlock(exitBlock);
         } finally {
-            blockScopeDepth--;
-            loopStack.pop();
+            popLocalScope(builder);
         }
-
-        if (!builder.getCurrentBlock().hasTerminator()) {
-            builder.emitGoto(incrBlock.getId(), loc);
-        }
-
-        // 递增循环变量（支持 step）
-        builder.switchToBlock(incrBlock);
-        int stepVal;
-        if (range.hasStep()) {
-            stepVal = lowerExpr(range.getStep(), builder);
-        } else {
-            stepVal = builder.emitConstInt(1, loc);
-        }
-        int incremented = builder.emitBinary(BinaryOp.ADD, loopVar, stepVal, MirType.ofInt(), loc);
-        builder.emitMoveTo(incremented, loopVar, loc);
-        builder.emitGoto(headerBlock.getId(), loc);
-
-        builder.switchToBlock(exitBlock);
         return -1;
     }
 
@@ -3196,49 +3331,55 @@ public class HirToMirLowering {
     private int lowerCStyleFor(CStyleForStmt node, MirBuilder builder) {
         SourceLocation loc = node.getLocation();
 
-        // init: 声明循环变量并赋初值
+        // init: 声明循环变量并赋初值（置于独立词法作用域）
         int initVal = lowerExpr(node.getInit(), builder);
-        int loopVar = builder.newLocal(node.getVarName(), MirType.ofObject("java/lang/Object"));
-        builder.emitMoveTo(initVal, loopVar, loc);
-
-        BasicBlock headerBlock = builder.newBlock();
-        BasicBlock bodyBlock = builder.newBlock();
-        BasicBlock incrBlock = builder.newBlock();
-        BasicBlock exitBlock = builder.newBlock();
-
-        builder.emitGoto(headerBlock.getId(), loc);
-
-        // header: condition check
-        builder.switchToBlock(headerBlock);
-        if (node.getCondition() != null) {
-            int cond = lowerExpr(node.getCondition(), builder);
-            builder.emitBranch(cond, bodyBlock.getId(), exitBlock.getId(), loc);
-        } else {
-            builder.emitGoto(bodyBlock.getId(), loc);
-        }
-
-        // body
-        builder.switchToBlock(bodyBlock);
-        loopStack.push(new LoopContext(node.getLabel(), incrBlock.getId(), exitBlock.getId()));
-        blockScopeDepth++;
+        pushLocalScope(builder);
         try {
-            lowerNode(node.getBody(), builder);
+            int loopVar = builder.newLocal(node.getVarName(), MirType.ofObject("java/lang/Object"));
+            bindLocal(builder, node.getVarName(), loopVar);
+            builder.emitMoveTo(initVal, loopVar, loc);
+
+            BasicBlock headerBlock = builder.newBlock();
+            BasicBlock bodyBlock = builder.newBlock();
+            BasicBlock incrBlock = builder.newBlock();
+            BasicBlock exitBlock = builder.newBlock();
+
+            builder.emitGoto(headerBlock.getId(), loc);
+
+            // header: condition check
+            builder.switchToBlock(headerBlock);
+            if (node.getCondition() != null) {
+                int cond = lowerExpr(node.getCondition(), builder);
+                builder.emitBranch(cond, bodyBlock.getId(), exitBlock.getId(), loc);
+            } else {
+                builder.emitGoto(bodyBlock.getId(), loc);
+            }
+
+            // body
+            builder.switchToBlock(bodyBlock);
+            loopStack.push(new LoopContext(node.getLabel(), incrBlock.getId(), exitBlock.getId()));
+            blockScopeDepth++;
+            try {
+                lowerNode(node.getBody(), builder);
+            } finally {
+                blockScopeDepth--;
+                loopStack.pop();
+            }
+            if (!builder.getCurrentBlock().hasTerminator()) {
+                builder.emitGoto(incrBlock.getId(), loc);
+            }
+
+            // incr: update expression
+            builder.switchToBlock(incrBlock);
+            if (node.getUpdate() != null) {
+                lowerExpr(node.getUpdate(), builder);
+            }
+            builder.emitGoto(headerBlock.getId(), loc);
+
+            builder.switchToBlock(exitBlock);
         } finally {
-            blockScopeDepth--;
-            loopStack.pop();
+            popLocalScope(builder);
         }
-        if (!builder.getCurrentBlock().hasTerminator()) {
-            builder.emitGoto(incrBlock.getId(), loc);
-        }
-
-        // incr: update expression
-        builder.switchToBlock(incrBlock);
-        if (node.getUpdate() != null) {
-            lowerExpr(node.getUpdate(), builder);
-        }
-        builder.emitGoto(headerBlock.getId(), loc);
-
-        builder.switchToBlock(exitBlock);
         return -1;
     }
 
@@ -3263,8 +3404,14 @@ public class HirToMirLowering {
 
         // 降级 try 体
         blockScopeDepth++;
-        int tryResult = lowerNode(node.getTryBlock(), builder);
-        blockScopeDepth--;
+        pushLocalScope(builder);
+        int tryResult;
+        try {
+            tryResult = lowerNode(node.getTryBlock(), builder);
+        } finally {
+            popLocalScope(builder);
+            blockScopeDepth--;
+        }
 
         // merge 块（同时也是 try 的 end 标记）
         BasicBlock mergeBlock = builder.newBlock();
@@ -3283,13 +3430,24 @@ public class HirToMirLowering {
             builder.switchToBlock(catchBlock);
 
             // 异常参数 local（MirCodeGenerator 在 handler 入口 ASTORE 栈顶异常）
-            int exLocal = builder.newLocal(catchClause.getParamName(),
-                    MirType.ofObject("java/lang/Exception"));
+            int exLocal;
+            int catchResult;
+            pushLocalScope(builder);
+            try {
+                exLocal = builder.newLocal(catchClause.getParamName(),
+                        MirType.ofObject("java/lang/Exception"));
+                bindLocal(builder, catchClause.getParamName(), exLocal);
 
-            // 降级 catch 体
-            blockScopeDepth++;
-            int catchResult = lowerNode(catchClause.getBody(), builder);
-            blockScopeDepth--;
+                // 降级 catch 体
+                blockScopeDepth++;
+                try {
+                    catchResult = lowerNode(catchClause.getBody(), builder);
+                } finally {
+                    blockScopeDepth--;
+                }
+            } finally {
+                popLocalScope(builder);
+            }
 
             // 密封 catch 参数作用域：重命名 catch 局部变量，防止在 catch 外部被名称查找误匹配
             List<MirLocal> allLocals = builder.getFunction().getLocals();
@@ -3582,12 +3740,14 @@ public class HirToMirLowering {
         if (expr instanceof BlockExpr) {
             BlockExpr blockExpr = (BlockExpr) expr;
             blockScopeDepth++;
+            pushLocalScope(builder);
             try {
                 for (Statement stmt : blockExpr.getStatements()) {
                     lowerNode(stmt, builder);
                 }
                 return lowerExpr(blockExpr.getResult(), builder);
             } finally {
+                popLocalScope(builder);
                 blockScopeDepth--;
             }
         }
@@ -3835,23 +3995,30 @@ public class HirToMirLowering {
         deepVarRefCollection = true;  // 深度收集：包括嵌套 lambda body 中的引用（传递性捕获）
         collectVarRefs(expr.getBody(), refNames);
         deepVarRefCollection = false;
-        // 过滤出真正的捕获变量
+        // 过滤出真正的捕获变量（按当前词法作用域栈精确解析，避免兄弟块失效槽位串绑）
+        FunctionScopeState outerScope = scopeState(builder);
         List<String> captures = new ArrayList<>();
+        Set<String> localCaptureNames = new HashSet<>();
         for (String name : refNames) {
             if (paramNames.contains(name)) continue;
             if ("this".equals(name)) continue;
-            // 检查是否存在于外部作用域的局部变量
-            boolean existsOuter = false;
-            for (MirLocal local : builder.getFunction().getLocals()) {
-                if (local.getName().equals(name)) { existsOuter = true; break; }
-            }
-            // 检查外层 lambda 的捕获变量（嵌套闭包：外层 lambda 捕获的变量存为 this.field）
+            // 1) 当前函数当前词法作用域内可见的局部变量
+            int outerLocalIdx = resolveVisibleLocal(name, builder);
+            boolean existsOuter = outerLocalIdx >= 0;
+            boolean isLocalOrCaptured = existsOuter;
+            // 2) 外层 lambda 的捕获变量（嵌套闭包：外层 lambda 捕获的变量存为 this.field）
             if (!existsOuter) {
                 for (Set<String> enclosingCaptures : lambdaCaptureStack) {
-                    if (enclosingCaptures.contains(name)) { existsOuter = true; break; }
+                    if (enclosingCaptures.contains(name)) {
+                        existsOuter = true;
+                        if (outerScope.localCaptureFields.contains(name)) {
+                            isLocalOrCaptured = true;
+                        }
+                        break;
+                    }
                 }
             }
-            // 当前实例字段也必须显式捕获。否则 lambda 降级后会在自身对象上
+            // 3) 当前实例字段也必须显式捕获。否则 lambda 降级后会在自身对象上
             // 解析同名字段，而不是读取定义 lambda 的外层实例字段。
             if (!existsOuter && currentEnclosingClassName != null) {
                 Set<String> enclosingFields = classFieldNames.get(currentEnclosingClassName);
@@ -3866,7 +4033,12 @@ public class HirToMirLowering {
                     || resolveKnownNovaClassInternalName(name) != null)) {
                 continue;
             }
-            if (existsOuter) captures.add(name);
+            if (existsOuter) {
+                captures.add(name);
+                if (isLocalOrCaptured) {
+                    localCaptureNames.add(name);
+                }
+            }
         }
 
         // 普通 lambda 的 this 必须保持词法作用域，不能把未限定成员调用解析到
@@ -3882,30 +4054,32 @@ public class HirToMirLowering {
             anonymousOuterOwners.put(lambdaName, enclosingOwner);
         }
 
-        // 可变捕获检测: 在 lambda body 中被赋值的捕获变量需要 Object[1] boxing
+        // 可变捕获检测: 在 lambda body 中被赋值的捕获变量需要 Object[1] boxing（按精确 localIndex 隔离）
         Set<String> assignedInBody = new HashSet<>();
         collectAssignedVarNames(expr.getBody(), assignedInBody);
+        Set<String> lambdaBoxedCaptures = new HashSet<>();
         for (String capName : captures) {
-            if (!assignedInBody.contains(capName)) continue;
-            if (boxedMutableCaptures.containsKey(capName)) continue;
-            // 找到外部局部变量
-            int origLocal = -1;
-            for (MirLocal local : builder.getFunction().getLocals()) {
-                if (local.getName().equals(capName)) {
-                    origLocal = local.getIndex();
-                    break;
+            int origLocal = resolveVisibleLocal(capName, builder);
+            if (origLocal >= 0) {
+                if (assignedInBody.contains(capName)
+                        && !outerScope.boxedLocalByOrigIndex.containsKey(origLocal)) {
+                    // 创建 Object[1] 数组并存入当前值
+                    int sizeConst = builder.emitConstInt(1, loc);
+                    int boxArray = builder.emitNewArray(sizeConst, loc);
+                    int zeroConst = builder.emitConstInt(0, loc);
+                    builder.emitIndexSet(boxArray, zeroConst, origLocal, loc);
+                    // 创建命名的 box 局部变量
+                    int boxLocal = builder.newLocal(capName + "$box", MirType.ofObject("[Ljava/lang/Object;"));
+                    builder.emitMoveTo(boxArray, boxLocal, loc);
+                    outerScope.boxedLocalByOrigIndex.put(origLocal, boxLocal);
                 }
+                if (outerScope.boxedLocalByOrigIndex.containsKey(origLocal)) {
+                    lambdaBoxedCaptures.add(capName);
+                }
+            } else if (outerScope.boxedCaptureFields.contains(capName)) {
+                // 嵌套 lambda 传递外层已装箱的可变捕获字段
+                lambdaBoxedCaptures.add(capName);
             }
-            if (origLocal < 0) continue;
-            // 创建 Object[1] 数组并存入当前值
-            int sizeConst = builder.emitConstInt(1, loc);
-            int boxArray = builder.emitNewArray(sizeConst, loc);
-            int zeroConst = builder.emitConstInt(0, loc);
-            builder.emitIndexSet(boxArray, zeroConst, origLocal, loc);
-            // 创建命名的 box 局部变量
-            int boxLocal = builder.newLocal(capName + "$box", MirType.ofObject("[Ljava/lang/Object;"));
-            builder.emitMoveTo(boxArray, boxLocal, loc);
-            boxedMutableCaptures.put(capName, boxLocal);
         }
 
         // 1. 创建捕获变量字段
@@ -3952,12 +4126,17 @@ public class HirToMirLowering {
                 invokeParams, EnumSet.of(Modifier.PUBLIC));
         MirBuilder invokeBuilder = new MirBuilder(invokeFunc);
         scopeCallableLocals.put(invokeFunc, new HashSet<Integer>());
+        FunctionScopeState invokeScope = new FunctionScopeState();
+        invokeScope.boxedCaptureFields.addAll(lambdaBoxedCaptures);
+        invokeScope.localCaptureFields.addAll(localCaptureNames);
+        functionScopes.put(invokeFunc, invokeScope);
         invokeBuilder.newLocal("this", MirType.ofObject(lambdaName));
         for (int i = 0; i < invokeParams.size(); i++) {
             MirParam p = invokeParams.get(i);
-            invokeBuilder.newLocal(p.getName(), p.getType());
+            int paramLocal = invokeBuilder.newLocal(p.getName(), p.getType());
+            bindLocal(invokeBuilder, p.getName(), paramLocal);
             // lambda 形参同样是调用方提供的动态值，允许 receiver lambda 调用语法。
-            markScopeCallableLocal(invokeBuilder, i + 1);
+            markScopeCallableLocal(invokeBuilder, paramLocal);
         }
 
         // 降级 lambda body（push 当前 lambda 的捕获变量，供嵌套 lambda 的捕获分析使用）
@@ -4002,7 +4181,7 @@ public class HirToMirLowering {
                 fields, methods);
         addGeneratedClass(lambdaClass);
 
-        // 5. 加载捕获变量值并实例化
+        // 5. 加载捕获变量值并实例化（按当前词法作用域查找精确槽位）
         int[] captureLocals = new int[captures.size()];
         for (int i = 0; i < captures.size(); i++) {
             String capName = captures.get(i);
@@ -4010,41 +4189,19 @@ public class HirToMirLowering {
                 captureLocals[i] = enclosingThis.getIndex();
                 continue;
             }
-            // 装箱的可变捕获：使用 Object[] box 引用
-            if (boxedMutableCaptures.containsKey(capName)) {
-                int bLocal = boxedMutableCaptures.get(capName);
-                List<MirLocal> curLocals = builder.getFunction().getLocals();
-                // boxLocal 有效（在当前 builder 中）→ 直接传递 box 引用
-                if (bLocal < curLocals.size()
-                        && curLocals.get(bLocal).getName().equals(capName + "$box")) {
-                    captureLocals[i] = bLocal;
-                    continue;
-                }
-                // 嵌套 lambda：boxLocal 属于外层 builder，从 this.field 获取 box 引用
-                MirLocal thisLocal = findThisLocal(builder);
-                if (thisLocal != null) {
-                    captureLocals[i] = builder.emitGetField(thisLocal.getIndex(), capName,
-                            MirType.ofObject("java/lang/Object"), loc);
-                    continue;
-                }
+            int capLocal = resolveVisibleLocal(capName, builder);
+            if (capLocal >= 0) {
+                Integer boxLocal = outerScope.boxedLocalByOrigIndex.get(capLocal);
+                captureLocals[i] = boxLocal != null ? boxLocal : capLocal;
+                continue;
             }
-            // 在外部函数中查找捕获变量的局部变量
-            int capLocal = -1;
-            for (MirLocal local : builder.getFunction().getLocals()) {
-                if (local.getName().equals(capName)) {
-                    capLocal = local.getIndex();
-                    break;
-                }
-            }
-            if (capLocal < 0) {
-                // 可能是外层 this 的字段
-                MirLocal thisLocal = findThisLocal(builder);
-                if (thisLocal != null) {
-                    capLocal = builder.emitGetField(thisLocal.getIndex(), capName,
-                            MirType.ofObject("java/lang/Object"), loc);
-                } else {
-                    capLocal = builder.emitConstNull(loc);
-                }
+            // 非当前函数可见局部变量：可能是外层 lambda 捕获字段或外层类字段
+            MirLocal thisLocal = findThisLocal(builder);
+            if (thisLocal != null) {
+                capLocal = builder.emitGetField(thisLocal.getIndex(), capName,
+                        MirType.ofObject("java/lang/Object"), loc);
+            } else {
+                capLocal = builder.emitConstNull(loc);
             }
             captureLocals[i] = capLocal;
         }
@@ -4105,13 +4262,10 @@ public class HirToMirLowering {
         String methodName = expr.getMethodName();
 
         if (!expr.hasTarget() && !expr.isConstructor()) {
-            // 局部函数引用 ::localFunc → 直接返回局部变量（嵌套函数已编译为 lambda）
-            for (int i = builder.getFunction().getLocals().size() - 1; i >= 0; i--) {
-                MirLocal local = builder.getFunction().getLocals().get(i);
-                if (!"this".equals(local.getName()) && !"$this".equals(local.getName())
-                        && methodName.equals(local.getName())) {
-                    return local.getIndex();
-                }
+            // 局部函数引用 ::localFunc → 直接返回当前词法作用域可见局部变量（嵌套函数已编译为 lambda）
+            int visibleMethodLocal = resolveVisibleLocal(methodName, builder);
+            if (visibleMethodLocal >= 0) {
+                return visibleMethodLocal;
             }
 
             // 当前类 / object（含继承链与外层 lambda/匿名类捕获链）成员函数引用
@@ -4584,73 +4738,57 @@ public class HirToMirLowering {
     }
 
     private int lowerVarRef(Identifier ref, MirBuilder builder) {
-        // 装箱可变捕获：外部作用域直接通过 Object[] box 访问
-        Integer boxLocal = boxedMutableCaptures.get(ref.getName());
-        if (boxLocal != null) {
-            List<MirLocal> locals = builder.getFunction().getLocals();
-            if (boxLocal < locals.size()
-                    && locals.get(boxLocal).getName().equals(ref.getName() + "$box")) {
+        FunctionScopeState currentScope = scopeState(builder);
+        int visibleLocal = resolveVisibleLocal(ref.getName(), builder);
+        if (visibleLocal >= 0) {
+            // 装箱可变捕获：外部作用域通过当前精确槽位对应的 Object[] box 访问
+            Integer boxLocal = currentScope.boxedLocalByOrigIndex.get(visibleLocal);
+            if (boxLocal != null) {
                 int zeroConst = builder.emitConstInt(0, ref.getLocation());
                 return builder.emitIndexGet(boxLocal, zeroConst,
                         MirType.ofObject("java/lang/Object"), ref.getLocation());
             }
-        }
-        // 顶层 var → GETSTATIC（可能被其他函数/闭包修改，不能用局部变量缓存）
-        // main() 内 blockScopeDepth > 0 时需检查同名块级局部变量（如 for 循环变量）避免冲突
-        if (topLevelFieldNames.containsKey(ref.getName())
-                && !Boolean.TRUE.equals(topLevelFieldNames.get(ref.getName()))
-                && !boxedMutableCaptures.containsKey(ref.getName())) {
-            // main() 内块作用域中，检查是否有更近的同名局部变量（如 for 循环变量）
-            if ("main".equals(builder.getFunction().getName()) && blockScopeDepth > 0) {
-                int count = 0;
-                for (MirLocal l : builder.getFunction().getLocals()) {
-                    if (ref.getName().equals(l.getName())) count++;
-                }
-                if (count == 0) {
-                    return builder.emitGetStatic(moduleClassName, ref.getName(),
-                            "Ljava/lang/Object;",
-                            MirType.ofObject("java/lang/Object"), ref.getLocation());
-                }
-                // 有同名局部变量 → 走局部变量查找（让 for 循环变量等优先匹配）
-            } else {
+            // 未被块级变量遮蔽的顶层 var → GETSTATIC（可能被其他函数/闭包修改）
+            if (currentScope.topLevelVarLocalIndices.contains(visibleLocal)) {
                 return builder.emitGetStatic(moduleClassName, ref.getName(),
                         "Ljava/lang/Object;",
                         MirType.ofObject("java/lang/Object"), ref.getLocation());
             }
-        }
-        // 查找已存在的局部变量（逆序查找，优先匹配最近声明的同名变量）
-        List<MirLocal> locals = builder.getFunction().getLocals();
-        for (int i = locals.size() - 1; i >= 0; i--) {
-            if (locals.get(i).getName().equals(ref.getName())) {
-                int idx = locals.get(i).getIndex();
-                // lazy 变量透明解包：内联 check-and-init
-                int[] lazyInfo = lazyVarLocals.get(ref.getName());
-                if (lazyInfo != null) {
-                    int lambdaLocal = lazyInfo[0], cacheLocal = lazyInfo[1], doneLocal = lazyInfo[2];
-                    SourceLocation loc = ref.getLocation();
-                    // if (!done) { cache = lambda(); done = true }
-                    BasicBlock initBlock = builder.newBlock();
-                    BasicBlock mergeBlock = builder.newBlock();
-                    builder.emitBranch(doneLocal, mergeBlock.getId(), initBlock.getId(), loc);
-                    builder.switchToBlock(initBlock);
-                    // 调用 lambda: invokedynamic bootstrapInvoke 分派 invoke()
-                    InvokeDynamicInfo dynInfo = new InvokeDynamicInfo(
-                            "invoke", "com/novalang/runtime/NovaBootstrap", "bootstrapInvoke",
-                            "(Ljava/lang/Object;)Ljava/lang/Object;");
-                    int result = builder.emitInvokeDynamic(dynInfo, new int[]{lambdaLocal},
-                            MirType.ofObject("java/lang/Object"), loc);
-                    builder.emitMoveTo(result, cacheLocal, loc);
-                    builder.emitMoveTo(builder.emitConstBool(true, loc), doneLocal, loc);
-                    builder.emitGoto(mergeBlock.getId(), loc);
-                    builder.switchToBlock(mergeBlock);
-                    return cacheLocal;
-                }
-                return idx;
+            // lazy 变量透明解包：仅当命中的正是 lazy 变量本身对应的槽位
+            int[] lazyInfo = lazyVarLocals.get(ref.getName());
+            if (lazyInfo != null && lazyInfo[0] == visibleLocal) {
+                int lambdaLocal = lazyInfo[0], cacheLocal = lazyInfo[1], doneLocal = lazyInfo[2];
+                SourceLocation loc = ref.getLocation();
+                // if (!done) { cache = lambda(); done = true }
+                BasicBlock initBlock = builder.newBlock();
+                BasicBlock mergeBlock = builder.newBlock();
+                builder.emitBranch(doneLocal, mergeBlock.getId(), initBlock.getId(), loc);
+                builder.switchToBlock(initBlock);
+                // 调用 lambda: invokedynamic bootstrapInvoke 分派 invoke()
+                InvokeDynamicInfo dynInfo = new InvokeDynamicInfo(
+                        "invoke", "com/novalang/runtime/NovaBootstrap", "bootstrapInvoke",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;");
+                int result = builder.emitInvokeDynamic(dynInfo, new int[]{lambdaLocal},
+                        MirType.ofObject("java/lang/Object"), loc);
+                builder.emitMoveTo(result, cacheLocal, loc);
+                builder.emitMoveTo(builder.emitConstBool(true, loc), doneLocal, loc);
+                builder.emitGoto(mergeBlock.getId(), loc);
+                builder.switchToBlock(mergeBlock);
+                return cacheLocal;
             }
+            return visibleLocal;
+        }
+        // 顶层 var → GETSTATIC（从其他函数/lambda 访问且未被当前 lambda 装箱捕获时）
+        if (topLevelFieldNames.containsKey(ref.getName())
+                && !Boolean.TRUE.equals(topLevelFieldNames.get(ref.getName()))
+                && !currentScope.boxedCaptureFields.contains(ref.getName())) {
+            return builder.emitGetStatic(moduleClassName, ref.getName(),
+                    "Ljava/lang/Object;",
+                    MirType.ofObject("java/lang/Object"), ref.getLocation());
         }
         // 顶层 val → GETSTATIC（从顶层函数访问时，无同名局部变量）
         if (topLevelFieldNames.containsKey(ref.getName())
-                && !boxedMutableCaptures.containsKey(ref.getName())) {
+                && !currentScope.boxedCaptureFields.contains(ref.getName())) {
             return builder.emitGetStatic(moduleClassName, ref.getName(),
                     "Ljava/lang/Object;",
                     MirType.ofObject("java/lang/Object"), ref.getLocation());
@@ -4757,7 +4895,7 @@ public class HirToMirLowering {
                     return builder.emitInvokeDynamic(getInfo, new int[]{local.getIndex()},
                             MirType.ofObject("java/lang/Object"), ref.getLocation());
                 }
-                if (outerOwner != null) {
+                if (outerOwner != null && !currentScope.localCaptureFields.contains(ref.getName())) {
                     Set<String> outerFields = classFieldNames.get(outerOwner);
                     if (outerFields != null && outerFields.contains(ref.getName())) {
                         int outerValue = builder.emitGetField(local.getIndex(), "$outer",
@@ -4769,7 +4907,7 @@ public class HirToMirLowering {
                 int fieldVal = builder.emitGetField(local.getIndex(), ref.getName(),
                         MirType.ofObject("java/lang/Object"), ref.getLocation());
                 // 装箱可变捕获：lambda 内部通过 this.field 访问 Object[] → 解包 field[0]
-                if (boxedMutableCaptures.containsKey(ref.getName())) {
+                if (currentScope.boxedCaptureFields.contains(ref.getName())) {
                     int zeroConst = builder.emitConstInt(0, ref.getLocation());
                     return builder.emitIndexGet(fieldVal, zeroConst,
                             MirType.ofObject("java/lang/Object"), ref.getLocation());
@@ -4801,11 +4939,8 @@ public class HirToMirLowering {
      * 顶层值、函数或当前接收者字段。只有没有值绑定时，Identifier 才代表 Java 类字面量。</p>
      */
     private boolean hasVisibleValueBinding(String name, MirBuilder builder) {
-        List<MirLocal> locals = builder.getFunction().getLocals();
-        for (MirLocal local : locals) {
-            if (name.equals(local.getName())) {
-                return true;
-            }
+        if (resolveVisibleLocal(name, builder) >= 0) {
+            return true;
         }
         if (topLevelFieldNames.containsKey(name)) {
             return true;
@@ -4816,7 +4951,7 @@ public class HirToMirLowering {
         if (localFunctionDecls.containsKey(name)) {
             return true;
         }
-        for (MirLocal local : locals) {
+        for (MirLocal local : builder.getFunction().getLocals()) {
             if (!"this".equals(local.getName()) && !"$this".equals(local.getName())) {
                 continue;
             }
@@ -6204,13 +6339,7 @@ public class HirToMirLowering {
     /** 局部变量函数调用: receiver.block(args) → $ScopeCall。返回 -1 表示不匹配 */
     private int tryLocalVarFunctionCall(int target, String methodName, int[] args,
                                         MirBuilder builder, SourceLocation loc) {
-        int methodLocalIdx = -1;
-        for (MirLocal local : builder.getFunction().getLocals()) {
-            if (local.getName().equals(methodName)) {
-                methodLocalIdx = local.getIndex();
-                break;
-            }
-        }
+        int methodLocalIdx = resolveVisibleLocal(methodName, builder);
         if (methodLocalIdx >= 0 && isScopeCallableLocal(builder, methodLocalIdx)) {
             // 检查 receiver 类型是否有同名方法 → 方法优先
             MirType tgtType = target >= 0 && target < builder.getFunction().getLocals().size()
@@ -7141,28 +7270,36 @@ public class HirToMirLowering {
 
     private int lowerAssign(AssignExpr expr, MirBuilder builder) {
         int value = lowerExpr(expr.getValue(), builder);
-        // 如果目标是已知局部变量，直接赋值到该变量（逆序查找，与 lowerVarRef 保持一致）
+        // 如果目标是已知局部变量，按当前词法作用域查找并赋值
         if (expr.getTarget() instanceof Identifier) {
             String varName = ((Identifier) expr.getTarget()).getName();
-            // 装箱可变捕获：写入 Object[] box
-            Integer boxLocal = boxedMutableCaptures.get(varName);
-            if (boxLocal != null) {
-                List<MirLocal> locals = builder.getFunction().getLocals();
-                // 外部作用域：box 局部变量在当前 builder 中
-                if (boxLocal < locals.size()
-                        && locals.get(boxLocal).getName().equals(varName + "$box")) {
+            FunctionScopeState currentScope = scopeState(builder);
+            int visibleLocal = resolveVisibleLocal(varName, builder);
+            if (visibleLocal >= 0) {
+                Integer boxLocal = currentScope.boxedLocalByOrigIndex.get(visibleLocal);
+                if (boxLocal != null) {
                     int zeroConst = builder.emitConstInt(0, expr.getLocation());
                     builder.emitIndexSet(boxLocal, zeroConst, value, expr.getLocation());
                     // 顶层 var + boxing: 同步到 $Module 静态字段 + ScriptContext
-                    if (topLevelFieldNames.containsKey(varName)
-                            && !Boolean.TRUE.equals(topLevelFieldNames.get(varName))) {
+                    if (currentScope.topLevelVarLocalIndices.contains(visibleLocal)) {
                         builder.emitPutStatic(moduleClassName, varName,
                                 "Ljava/lang/Object;", value, expr.getLocation());
                         emitScriptContextSet(builder, varName, value, expr.getLocation());
                     }
                     return value;
                 }
-                // lambda 内部：通过 this.field 访问 Object[] box
+                builder.emitMoveTo(value, visibleLocal, expr.getLocation());
+                // 顶层 var → 同步写入 $Module 静态字段 + ScriptContext（REPL 兼容）
+                if (currentScope.topLevelVarLocalIndices.contains(visibleLocal)) {
+                    builder.emitPutStatic(moduleClassName, varName,
+                            "Ljava/lang/Object;", value, expr.getLocation());
+                    emitScriptContextSet(builder, varName, value, expr.getLocation());
+                }
+                return visibleLocal;
+            }
+            List<MirLocal> locals = builder.getFunction().getLocals();
+            // lambda 内部对已装箱可变捕获赋值：通过 this.field 访问 Object[] box
+            if (currentScope.boxedCaptureFields.contains(varName)) {
                 for (MirLocal local : locals) {
                     if ("this".equals(local.getName())) {
                         int fieldVal = builder.emitGetField(local.getIndex(), varName,
@@ -7178,21 +7315,6 @@ public class HirToMirLowering {
                         }
                         return value;
                     }
-                }
-            }
-            List<MirLocal> locals = builder.getFunction().getLocals();
-            for (int i = locals.size() - 1; i >= 0; i--) {
-                if (locals.get(i).getName().equals(varName)) {
-                    builder.emitMoveTo(value, locals.get(i).getIndex(), expr.getLocation());
-                    // 顶层 var → 同步写入 $Module 静态字段 + ScriptContext（REPL 兼容）
-                    if (topLevelFieldNames.containsKey(varName)
-                            && !Boolean.TRUE.equals(topLevelFieldNames.get(varName))
-                            && !boxedMutableCaptures.containsKey(varName)) {
-                        builder.emitPutStatic(moduleClassName, varName,
-                                "Ljava/lang/Object;", value, expr.getLocation());
-                        emitScriptContextSet(builder, varName, value, expr.getLocation());
-                    }
-                    return locals.get(i).getIndex();
                 }
             }
             // 顶层 var → PUTSTATIC（从 lambda/顶层函数内赋值，无同名局部变量）
